@@ -215,3 +215,75 @@ fn literal_whole_words_multiline_and_language_rules() {
         ]
     );
 }
+#[test]
+fn directory_search_filters_decodes_and_revalidates_results() {
+    use joytext::directory;
+    use std::{fs, path::Path};
+
+    let root = tempfile::tempdir().unwrap();
+    let p = root.path();
+    for dir in ["src/nested", ".git"] {
+        fs::create_dir_all(p.join(dir)).unwrap();
+    }
+    fs::write(p.join("src/a.rs"), "甲：标记 A\r\n另一行：标记 B").unwrap();
+    let mut utf16 = vec![0xff, 0xfe];
+    utf16.extend("标记 C".encode_utf16().flat_map(u16::to_le_bytes));
+    fs::write(p.join("src/nested/b.rs"), utf16).unwrap();
+    fs::write(p.join("config.toml"), "标记 D").unwrap();
+    fs::write(p.join("ignored.txt"), "标记 E").unwrap();
+    fs::write(p.join(".git/internal.toml"), "标记 F").unwrap();
+    fs::write(p.join("src/nested/bin.rs"), [0, 1, 2]).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(p.join("src"), p.join("src/nested/loop")).unwrap();
+
+    let query = Query {
+        pattern: "标记".into(),
+        ..Query::default()
+    };
+    let found = directory::scan(p, &query, "src/**/*.rs, *.toml", || false).unwrap();
+    assert_eq!(found.skipped, 1);
+    assert_eq!(found.hits.len(), 4);
+    assert_eq!(found.hits[0].path, Path::new("config.toml"));
+    assert_eq!(found.hits[1].path, Path::new("src/a.rs"));
+    assert_eq!((found.hits[1].line, found.hits[1].column), (0, 2));
+    assert_eq!(found.hits[3].path, Path::new("src/nested/b.rs"));
+    let hit = &found.hits[1];
+    for updated in [
+        "添加一行\n甲：标记 A\r\n另一行：标记 B",
+        "插入前缀甲：标记 A\r\n另一行：标记 B",
+    ] {
+        let rope = ropey::Rope::from_str(updated);
+        let chosen = hit.revalidate(&rope, &query, || false).unwrap().unwrap();
+        assert_eq!(rope.slice(chosen.clone()), "标记");
+        assert_eq!(rope.char(chosen.end + 1), 'A');
+    }
+    let removed = ropey::Rope::from_str("甲：已删除\r\n另一行：标记 B");
+    assert_eq!(hit.revalidate(&removed, &query, || false).unwrap(), None);
+    let ambiguous = ropey::Rope::from_str("空行\n甲：标记 A\n甲：标记 A");
+    assert_eq!(hit.revalidate(&ambiguous, &query, || false).unwrap(), None);
+}
+
+#[test]
+fn directory_search_can_cancel_during_read_and_caps_results() {
+    use joytext::directory;
+    use std::{cell::Cell, fs};
+
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("many.txt"), "X\n".repeat(150_000)).unwrap();
+    let query = Query {
+        pattern: "^X$".into(),
+        regex: true,
+        ..Query::default()
+    };
+    let checks = Cell::new(0);
+    assert!(matches!(
+        directory::scan(root.path(), &query, "", || {
+            checks.set(checks.get() + 1);
+            checks.get() >= 5
+        }),
+        Err(message) if message.contains("取消")
+    ));
+    let found = directory::scan(root.path(), &query, "", || false).unwrap();
+    assert_eq!(found.hits.len(), directory::HIT_LIMIT);
+    assert!(found.truncated);
+}

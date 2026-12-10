@@ -1235,6 +1235,7 @@ dependencies = [
  "tempfile",
  "unicode-segmentation",
  "unicode-width",
+ "walkdir",
 ]
 
 [[package]]

@@ -1,5 +1,6 @@
 use cpui::Waker;
 use joytext::{
+    directory::{self, Hit, Results},
     document::Snapshot,
     search::{Matches, Query},
     storage::{self, Expected, Fingerprint, Loaded},
@@ -7,6 +8,7 @@ use joytext::{
 use ropey::Rope;
 use std::{
     io,
+    ops::Range,
     path::PathBuf,
     sync::{
         Arc,
@@ -41,7 +43,37 @@ pub enum Job {
         snapshot: Snapshot,
     },
     Search(Box<SearchTask>),
+    Directory(Box<DirectoryTask>),
 }
+
+pub struct DirectoryTask {
+    pub serial: u64,
+    pub generation: Arc<AtomicU64>,
+    pub query: Query,
+    pub action: DirectoryAction,
+}
+
+pub enum DirectoryAction {
+    Scan {
+        root: PathBuf,
+        filter: String,
+    },
+    Jump {
+        id: u64,
+        snapshot: Snapshot,
+        hit: Box<Hit>,
+    },
+}
+
+pub enum DirectoryOutcome {
+    Scan(Result<Results, String>),
+    Jump {
+        id: u64,
+        revision: u64,
+        result: Result<Option<Range<usize>>, String>,
+    },
+}
+
 pub enum Completion {
     Opened(PathBuf, io::Result<Box<Loaded>>),
     Saved {
@@ -54,6 +86,10 @@ pub enum Completion {
         task: Box<SearchTask>,
         result: Result<Arc<Matches>, String>,
         updated: Option<Rope>,
+    },
+    Directory {
+        serial: u64,
+        outcome: DirectoryOutcome,
     },
 }
 pub struct Worker {
@@ -110,6 +146,29 @@ impl Worker {
                             task,
                             result,
                             updated,
+                        }
+                    }
+                    Job::Directory(task) => {
+                        let cancelled = || task.serial != task.generation.load(Ordering::Relaxed);
+                        if cancelled() {
+                            continue;
+                        }
+                        let outcome = match task.action {
+                            DirectoryAction::Scan { root, filter } => DirectoryOutcome::Scan(
+                                directory::scan(&root, &task.query, &filter, cancelled),
+                            ),
+                            DirectoryAction::Jump { id, snapshot, hit } => DirectoryOutcome::Jump {
+                                id,
+                                revision: snapshot.revision,
+                                result: hit.revalidate(&snapshot.text, &task.query, cancelled),
+                            },
+                        };
+                        if cancelled() {
+                            continue;
+                        }
+                        Completion::Directory {
+                            serial: task.serial,
+                            outcome,
                         }
                     }
                 };

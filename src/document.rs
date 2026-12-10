@@ -1,8 +1,9 @@
 use ropey::{Rope, RopeSlice};
+use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::VecDeque, ops::Range};
 use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Encoding {
     #[default]
     Utf8,
@@ -31,7 +32,7 @@ impl Encoding {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Eol {
     Lf,
     CrLf,
@@ -88,7 +89,7 @@ impl Eol {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Selection {
     pub anchor: usize,
     pub caret: usize,
@@ -144,6 +145,14 @@ impl Document {
             next_revision: 1,
             saved_revision: 0,
         }
+    }
+    pub fn recovered(text: &str, encoding: Encoding, eol: Eol, selection: Selection) -> Self {
+        let mut doc = Self::new(text, encoding);
+        doc.state.eol = eol;
+        doc.state.revision = 1;
+        doc.next_revision = 2;
+        doc.select(selection.anchor, selection.caret);
+        doc
     }
     pub fn text(&self) -> &Rope {
         &self.state.text
@@ -261,15 +270,7 @@ impl Document {
         self.text().line_to_char(line) + column.min(self.line_body(line).len_chars())
     }
     pub fn line_body(&self, line: usize) -> RopeSlice<'_> {
-        let raw = self.text().line(line);
-        let mut end = raw.len_chars();
-        if end > 0 && raw.char(end - 1) == '\n' {
-            end -= 1;
-        }
-        if end > 0 && raw.char(end - 1) == '\r' {
-            end -= 1;
-        }
-        raw.slice(..end)
+        line_body(&self.state.text, line)
     }
 
     // GraphemeCursor asks for adjacent chunks when a grapheme spans two rope leaves.
@@ -425,4 +426,16 @@ impl Document {
         self.replace(0..self.text().len_chars(), &output);
         self.select(self.at_line_column(a.0, a.1), self.at_line_column(b.0, b.1));
     }
+}
+
+pub(crate) fn line_body(text: &Rope, line: usize) -> RopeSlice<'_> {
+    let raw = text.line(line);
+    let mut end = raw.len_chars();
+    if end > 0 && raw.char(end - 1) == '\n' {
+        end -= 1;
+    }
+    if end > 0 && raw.char(end - 1) == '\r' {
+        end -= 1;
+    }
+    raw.slice(..end)
 }

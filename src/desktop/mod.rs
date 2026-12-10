@@ -1,6 +1,8 @@
 mod commands;
+mod directory;
 mod interface;
 mod line;
+mod recovery;
 mod settings;
 #[cfg(test)]
 mod tests;
@@ -14,6 +16,7 @@ use joytext::{
     search::{Matches, Query},
     storage::{self, Expected, Fingerprint},
 };
+use recovery::{Draft, Recovery, Restored};
 use settings::Settings;
 use std::{
     collections::{HashMap, HashSet},
@@ -33,6 +36,7 @@ struct Tab {
     file: Option<(PathBuf, Fingerprint)>,
     doc: Document,
     view: View,
+    recovery: Option<(PathBuf, u64)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,6 +50,7 @@ enum Panel {
     Find,
     Replace,
     Line,
+    Directory,
 }
 
 struct SearchCache {
@@ -63,6 +68,7 @@ pub struct Editor {
     next_id: u64,
     prefs: Settings,
     config: Option<PathBuf>,
+    recovery: Option<Recovery>,
     notice: String,
     focus_editor: bool,
     focus_field: bool,
@@ -74,6 +80,8 @@ pub struct Editor {
     initial: Vec<PathBuf>,
     worker: Option<Worker>,
     search_worker: Option<Worker>,
+    directory_worker: Option<Worker>,
+    directory: directory::DirectoryPanel,
     search_generation: Arc<AtomicU64>,
     searching: bool,
     opening: HashSet<PathBuf>,
@@ -126,7 +134,9 @@ impl Editor {
                 Theme::light().with_accent(Color::hex(0x176e71)),
                 Theme::dark().with_accent(Color::hex(0x72c9c1)),
             );
-        (Self::new(prefs, dir, files, notice), options)
+        let mut app = Self::new(prefs, dir, files, notice);
+        app.restore_recovery();
+        (app, options)
     }
     fn new(
         prefs: Settings,
@@ -140,6 +150,7 @@ impl Editor {
             next_id: 1,
             prefs,
             config,
+            recovery: None,
             notice,
             focus_editor: true,
             focus_field: false,
@@ -151,6 +162,8 @@ impl Editor {
             initial,
             worker: None,
             search_worker: None,
+            directory_worker: None,
+            directory: directory::DirectoryPanel::default(),
             search_generation: Arc::default(),
             searching: false,
             opening: HashSet::new(),
@@ -172,6 +185,7 @@ impl Editor {
             file: None,
             doc: Document::default(),
             view: View::default(),
+            recovery: None,
         });
         self.activate(self.tabs.len() - 1);
     }
@@ -180,6 +194,87 @@ impl Editor {
         self.focus_editor = true;
         self.search = None;
         self.stop_search();
+    }
+    fn restore_recovery(&mut self) {
+        let Some(config) = &self.config else { return };
+        let (recovery, drafts, errors) = match Recovery::open(config) {
+            Ok(result) => result,
+            Err(e) => {
+                self.notice = format!("读取崩溃恢复目录失败：{e}");
+                return;
+            }
+        };
+        self.recovery = Some(recovery);
+        let count = drafts.len();
+        if count > 0 {
+            self.tabs.clear();
+        }
+        for Restored {
+            path,
+            mut name,
+            mut original,
+            document,
+        } in drafts
+        {
+            if original
+                .as_ref()
+                .is_some_and(|(p, _)| self.by_path(p).is_some())
+            {
+                original = None;
+                name.push_str("（恢复副本）");
+            }
+            let id = self.next_id;
+            self.next_id += 1;
+            let mut view = View::default();
+            view.reveal = true;
+            self.tabs.push(Tab {
+                id,
+                name,
+                file: original,
+                recovery: Some((path, document.revision())),
+                doc: document,
+                view,
+            });
+        }
+        if count > 0 {
+            self.notice = format!("已恢复 {count} 个未保存的文档");
+        }
+        if errors > 0 {
+            self.notice = format!("恢复了 {count} 个文档，{errors} 个恢复副本无法处理");
+        }
+    }
+    fn sync_recovery(&mut self, ui: &Ui<'_>) {
+        let Some(recovery) = &mut self.recovery else {
+            return;
+        };
+        if let Some(error) = recovery.error() {
+            self.notice = error;
+        }
+        let waker = ui.waker();
+        for tab in &mut self.tabs {
+            if !tab.doc.dirty() {
+                if let Some((path, _)) = tab.recovery.take() {
+                    recovery.queue(&waker, path, None);
+                }
+                continue;
+            }
+            let revision = tab.doc.revision();
+            let (path, last) = tab
+                .recovery
+                .get_or_insert_with(|| (recovery.allocate(), u64::MAX));
+            if *last != revision {
+                *last = revision;
+                recovery.queue(
+                    &waker,
+                    path.clone(),
+                    Some(Draft {
+                        name: tab.name.clone(),
+                        original: tab.file.clone(),
+                        snapshot: tab.doc.snapshot(),
+                    }),
+                );
+            }
+        }
     }
     fn stop_search(&mut self) {
         self.search_generation.fetch_add(1, Ordering::Relaxed);
@@ -205,10 +300,10 @@ impl Editor {
             .position(|t| t.file.as_ref().is_some_and(|(p, _)| p == path))
     }
     fn submit(&mut self, ui: &Ui<'_>, job: Job) -> bool {
-        let slot = if matches!(job, Job::Search(_)) {
-            &mut self.search_worker
-        } else {
-            &mut self.worker
+        let slot = match &job {
+            Job::Search(_) => &mut self.search_worker,
+            Job::Directory(_) => &mut self.directory_worker,
+            _ => &mut self.worker,
         };
         let worker = slot.get_or_insert_with(|| Worker::start(ui.waker()));
         if worker.send.send(job).is_err() {
@@ -226,6 +321,9 @@ impl Editor {
                 return;
             }
         };
+        self.open_resolved(ui, path);
+    }
+    fn open_resolved(&mut self, ui: &Ui<'_>, path: PathBuf) {
         if let Some(index) = self.by_path(&path) {
             self.activate(index);
             return;
@@ -298,6 +396,7 @@ impl Editor {
         }
     }
     fn dialog_results(&mut self, ui: &mut Ui<'_>) {
+        self.directory_dialog_result(ui);
         match ui.file_dialog_outcome("open") {
             Some(FileDialogOutcome::Chosen(paths)) => {
                 for p in paths.iter().cloned() {
@@ -351,10 +450,14 @@ impl Editor {
             Completion::Opened(path, result) => {
                 self.opening.remove(&path);
                 match result {
-                    Err(err) => self.notice = format!("打开 {} 失败：{err}", path.display()),
+                    Err(err) => {
+                        self.directory.take_jump(&path);
+                        self.notice = format!("打开 {} 失败：{err}", path.display());
+                    }
                     Ok(loaded) => {
                         if let Some(index) = self.by_path(&loaded.path) {
                             self.activate(index);
+                            self.finish_directory_open(ui, &loaded.path);
                             return;
                         }
                         let reuse = self.tabs.len() == 1
@@ -371,6 +474,7 @@ impl Editor {
                             doc: loaded.document,
                             view: View::default(),
                             file: Some((loaded.path.clone(), loaded.fingerprint)),
+                            recovery: None,
                         };
                         if reuse {
                             self.tabs[0] = tab;
@@ -379,7 +483,8 @@ impl Editor {
                         }
                         self.activate(self.tabs.len() - 1);
                         self.notice.clear();
-                        self.remember(loaded.path);
+                        self.remember(loaded.path.clone());
+                        self.finish_directory_open(ui, &loaded.path);
                     }
                 }
             }
@@ -401,6 +506,9 @@ impl Editor {
                             tab.doc.mark_saved(revision);
                             tab.name = file_name(&path);
                             tab.file = Some((path.clone(), hash));
+                            if let Some((_, last)) = &mut tab.recovery {
+                                *last = u64::MAX;
+                            }
                             self.notice = format!("已保存 {}", tab.name);
                             self.remember(path);
                         }
@@ -451,6 +559,7 @@ impl Editor {
                     }
                 }
             }
+            Completion::Directory { serial, outcome } => self.directory_complete(serial, outcome),
         }
     }
     fn cancel_close(&mut self) {
@@ -458,10 +567,15 @@ impl Editor {
         self.prompt = None;
         self.discarded.clear();
     }
-    fn remove(&mut self, id: u64) {
+    fn remove(&mut self, ui: &Ui<'_>, id: u64) {
         let Some(i) = self.by_id(id) else { return };
         let active = self.tabs[self.active].id;
-        self.tabs.remove(i);
+        let tab = self.tabs.remove(i);
+        if let Some(recovery) = &mut self.recovery
+            && let Some((path, _)) = tab.recovery
+        {
+            recovery.queue(&ui.waker(), path, None);
+        }
         if self.tabs.is_empty() {
             self.blank();
         } else {
@@ -487,8 +601,19 @@ impl Editor {
         let Some(tab) = needs_save else {
             self.cancel_close();
             match target {
-                Target::Window => ui.close_window(),
-                Target::Tab(id) => self.remove(id),
+                Target::Window => {
+                    if let Some(mut recovery) = self.recovery.take() {
+                        let waker = ui.waker();
+                        for tab in &mut self.tabs {
+                            if let Some((path, _)) = tab.recovery.take() {
+                                recovery.queue(&waker, path, None);
+                            }
+                        }
+                        drop(recovery);
+                    }
+                    ui.close_window();
+                }
+                Target::Tab(id) => self.remove(ui, id),
             }
             return;
         };
@@ -529,6 +654,9 @@ impl Editor {
         }
     }
     fn show_panel(&mut self, panel: Panel) {
+        if self.panel == Some(Panel::Directory) {
+            self.directory.cancel();
+        }
         self.panel = Some(panel);
         self.focus_field = true;
         self.focus_editor = false;
@@ -665,6 +793,7 @@ impl Editor {
             }
             Find => self.show_panel(Panel::Find),
             Replace => self.show_panel(Panel::Replace),
+            FindInDirectory => self.show_directory(),
             Next | Previous => self.search_action(ui, SearchOp::Find(cmd == Next)),
             GoTo => self.show_panel(Panel::Line),
             Numbers | Wrap | ZoomIn | ZoomOut | ZoomReset => {

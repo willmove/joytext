@@ -73,6 +73,153 @@ impl Desktop {
             self.frame();
         }
     }
+    fn wait_for(&mut self, predicate: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !predicate(self) {
+            assert!(Instant::now() < deadline, "UI did not update");
+            std::thread::sleep(Duration::from_millis(3));
+            self.frame();
+        }
+    }
+}
+
+#[test]
+fn directory_panel_opens_and_rechecks_a_result_after_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let current = temp.path().join("current.txt");
+    let target = temp.path().join("match.txt");
+    fs::write(&current, "open this first").unwrap();
+    fs::write(&target, "甲：找到我 ready\n").unwrap();
+    let mut d = Desktop::new();
+    d.app.initial.push(current);
+    d.frame();
+    d.drain();
+    d.shortcut("mod-shift-f");
+    d.frame();
+    d.type_text("找到我");
+    d.key(Key::Enter);
+    let result = "match.txt:1:3  甲：找到我 ready";
+    d.wait_for(|d| {
+        d.ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some(result))
+    });
+    d.click(result);
+    d.drain();
+    assert_eq!(d.app.tabs[d.app.active].doc.selected_text(), "找到我");
+    let doc = &mut d.app.tabs[d.app.active].doc;
+    doc.replace(0..0, "新行\n");
+    d.frame();
+    d.click(result);
+    d.wait_for(|d| d.app.tabs[d.app.active].doc.selected_text() == "找到我");
+    let doc = &mut d.app.tabs[d.app.active].doc;
+    assert_eq!(doc.line_column(doc.selection().range().start), (1, 2));
+    doc.insert("removed");
+    d.frame();
+    d.click(result);
+    d.wait_for(|d| d.app.notice.contains("匹配已失效"));
+}
+
+#[test]
+fn recovery_keeps_dirty_tabs_protects_disk_and_cleans_up_after_save_or_discard() {
+    use joytext::document::Encoding;
+
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config");
+    let file = temp.path().join("named.txt");
+    fs::write(&file, b"old\r\nsecond\n").unwrap();
+    {
+        let mut d = Desktop::new();
+        d.app.config = Some(config.clone());
+        d.app.restore_recovery();
+        d.type_text("未命名草稿");
+        d.app.initial.push(file.clone());
+        d.frame();
+        d.drain();
+        let tab = &mut d.app.tabs[d.app.active];
+        tab.doc.set_encoding(Encoding::Utf16Le);
+        tab.doc.replace(0..0, "local\r\n");
+        d.frame();
+
+        let mut other = Desktop::new();
+        other.app.config = Some(config.clone());
+        other.app.restore_recovery();
+        assert_eq!(other.app.tabs.len(), 1);
+        assert!(!other.app.tabs[0].doc.dirty());
+    }
+    fs::write(&file, "外部修改").unwrap();
+    {
+        let mut d = Desktop::new();
+        d.app.config = Some(config.clone());
+        d.app.restore_recovery();
+        assert_eq!(d.app.tabs.len(), 2);
+        assert_eq!(d.app.tabs[0].doc.text(), "未命名草稿");
+        assert!(d.app.tabs.iter().all(|t| t.doc.dirty()));
+        assert_eq!(d.app.tabs[1].doc.text(), "local\r\nold\r\nsecond\n");
+        assert_eq!(d.app.tabs[1].doc.encoding(), Encoding::Utf16Le);
+        d.app.activate(1);
+        d.frame();
+        d.shortcut("mod-s");
+        d.drain();
+        assert!(d.app.notice.contains("其他程序修改"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "外部修改");
+        d.shortcut("mod-w");
+        d.click("放弃更改");
+        assert_eq!(d.app.tabs.len(), 1);
+        d.frame();
+        let dialog = d.shortcut("mod-s").file_dialog.unwrap().0;
+        d.ctx.input.file_dialog = Some((dialog, vec![temp.path().join("saved.txt")]));
+        d.frame();
+        d.drain();
+        assert!(!d.app.tabs[0].doc.dirty());
+    }
+    let mut d = Desktop::new();
+    d.app.config = Some(config);
+    d.app.restore_recovery();
+    assert_eq!(d.app.tabs.len(), 1);
+    assert!(!d.app.tabs[0].doc.dirty());
+    assert_eq!(
+        fs::read_to_string(temp.path().join("saved.txt")).unwrap(),
+        "未命名草稿"
+    );
+}
+
+#[test]
+fn recovery_skips_a_draft_already_written_to_disk_and_keeps_corrupt_records() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config");
+    let file = temp.path().join("saved.txt");
+    fs::write(&file, "before").unwrap();
+    {
+        let mut d = Desktop::new();
+        d.app.config = Some(config.clone());
+        d.app.restore_recovery();
+        d.app.initial.push(file.clone());
+        d.frame();
+        d.drain();
+        d.type_text("after-");
+    }
+    // The write reached disk, but the editor never processed the save receipt.
+    fs::write(&file, "after-before").unwrap();
+    let session = config.join("recovery/0");
+    fs::write(session.join("broken.json"), b"{").unwrap();
+    let mut d = Desktop::new();
+    d.app.config = Some(config);
+    d.app.restore_recovery();
+    assert_eq!(d.app.tabs.len(), 1);
+    assert!(!d.app.tabs[0].doc.dirty());
+    assert!(d.app.notice.contains("1 个恢复副本无法处理"));
+    assert_eq!(
+        fs::read_dir(session)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+            .map(|e| e.file_name())
+            .collect::<Vec<_>>(),
+        ["broken.json"]
+    );
 }
 
 #[test]

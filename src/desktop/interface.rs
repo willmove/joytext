@@ -353,6 +353,7 @@ impl App for Editor {
             .worker
             .iter()
             .chain(&self.search_worker)
+            .chain(&self.directory_worker)
             .flat_map(|w| w.results.try_iter())
             .collect();
         for result in completed {
@@ -366,8 +367,10 @@ impl App for Editor {
         ui.column().fill().children(|ui| {
             self.menus(ui);
             self.tab_bar(ui);
-            if let Some(panel) = self.panel {
-                self.panel(ui, panel);
+            match self.panel {
+                Some(Panel::Directory) => self.directory_panel(ui),
+                Some(panel) => self.panel(ui, panel),
+                None => {}
             }
             ui.separator();
             let tab = &mut self.tabs[self.active];
@@ -392,6 +395,7 @@ impl App for Editor {
             }
         }
         self.close_flow(ui);
+        self.sync_recovery(ui);
         let t = &self.tabs[self.active];
         if self.search.as_ref().is_some_and(|cache| {
             cache.id != t.id || cache.revision != t.doc.revision() || cache.query != self.query

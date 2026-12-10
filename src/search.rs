@@ -11,6 +11,28 @@ pub struct Query {
     pub regex: bool,
 }
 
+impl Query {
+    pub fn compile(&self) -> Result<Regex, String> {
+        if self.pattern.is_empty() {
+            return Err("请输入查找内容".into());
+        }
+        let mut pattern = if self.regex {
+            self.pattern.clone()
+        } else {
+            regex::escape(&self.pattern)
+        };
+        if self.whole_word {
+            pattern = format!(r"\b(?:{pattern})\b");
+        }
+        RegexBuilder::new(&pattern)
+            .case_insensitive(!self.case_sensitive)
+            .multi_line(true)
+            .crlf(true)
+            .build()
+            .map_err(|e| format!("正则表达式无效：{e}"))
+    }
+}
+
 pub struct Matches {
     regex: Regex,
     expand: bool,
@@ -30,23 +52,7 @@ impl Matches {
         query: &Query,
         cancelled: impl Fn() -> bool,
     ) -> Result<Self, String> {
-        if query.pattern.is_empty() {
-            return Err("请输入查找内容".into());
-        }
-        let mut pattern = if query.regex {
-            query.pattern.clone()
-        } else {
-            regex::escape(&query.pattern)
-        };
-        if query.whole_word {
-            pattern = format!(r"\b(?:{pattern})\b");
-        }
-        let regex = RegexBuilder::new(&pattern)
-            .case_insensitive(!query.case_sensitive)
-            .multi_line(true)
-            .crlf(true)
-            .build()
-            .map_err(|e| format!("正则表达式无效：{e}"))?;
+        let regex = query.compile()?;
         let text = rope.to_string();
         let mut anchors = Vec::new();
         let mut count = 0usize;

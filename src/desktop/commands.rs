@@ -8,7 +8,7 @@ cpui::actions! {
         Paste = "edit.paste", SelectAll = "edit.select-all", Duplicate = "edit.duplicate-line",
         Trim = "edit.trim", Upper = "edit.upper", Lower = "edit.lower",
         Find = "search.find", Replace = "search.replace", Next = "search.next",
-        Previous = "search.previous", GoTo = "navigate.line",
+        Previous = "search.previous", FindInDirectory = "search.directory", GoTo = "navigate.line",
         Numbers = "view.numbers", Wrap = "view.wrap", ZoomIn = "view.zoom-in",
         ZoomOut = "view.zoom-out", ZoomReset = "view.zoom-reset",
     }
@@ -39,6 +39,7 @@ pub const EDIT: &[Item] = &[
 pub const SEARCH: &[Item] = &[
     (Find, "查找…", "mod-f"),
     (Replace, "替换…", "mod-h"),
+    (FindInDirectory, "在目录中查找…", "mod-shift-f"),
     (Next, "下一个匹配", "f3"),
     (Previous, "上一个匹配", "shift-f3"),
     (GoTo, "转到行…", "mod-g"),
