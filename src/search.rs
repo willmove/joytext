@@ -1,7 +1,7 @@
 use crate::document::{Document, Eol};
 use regex::{NoExpand, Regex, RegexBuilder};
 use ropey::Rope;
-use std::ops::Range;
+use std::{fmt, ops::Range};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Query {
@@ -11,10 +11,29 @@ pub struct Query {
     pub regex: bool,
 }
 
+#[derive(Debug)]
+pub enum SearchError {
+    EmptyQuery,
+    InvalidRegex(regex::Error),
+    Cancelled,
+}
+
+impl fmt::Display for SearchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyQuery => f.write_str("请输入查找内容"),
+            Self::InvalidRegex(error) => write!(f, "正则表达式无效：{error}"),
+            Self::Cancelled => f.write_str("查找已取消"),
+        }
+    }
+}
+
+impl std::error::Error for SearchError {}
+
 impl Query {
-    pub fn compile(&self) -> Result<Regex, String> {
+    pub fn compile(&self) -> Result<Regex, SearchError> {
         if self.pattern.is_empty() {
-            return Err("请输入查找内容".into());
+            return Err(SearchError::EmptyQuery);
         }
         let mut pattern = if self.regex {
             self.pattern.clone()
@@ -29,7 +48,7 @@ impl Query {
             .multi_line(true)
             .crlf(true)
             .build()
-            .map_err(|e| format!("正则表达式无效：{e}"))
+            .map_err(SearchError::InvalidRegex)
     }
 }
 
@@ -44,14 +63,14 @@ pub struct Matches {
 const STRIDE: usize = 64;
 
 impl Matches {
-    pub fn build(doc: &Document, query: &Query) -> Result<Self, String> {
+    pub fn build(doc: &Document, query: &Query) -> Result<Self, SearchError> {
         Self::from_rope(doc.text(), query, || false)
     }
     pub fn from_rope(
         rope: &Rope,
         query: &Query,
         cancelled: impl Fn() -> bool,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, SearchError> {
         let regex = query.compile()?;
         let text = rope.to_string();
         let mut anchors = Vec::new();
@@ -59,7 +78,7 @@ impl Matches {
         for found in regex.find_iter(&text) {
             if count.is_multiple_of(STRIDE) {
                 if cancelled() {
-                    return Err("查找已取消".into());
+                    return Err(SearchError::Cancelled);
                 }
                 anchors.push(found.range());
             }

@@ -1,11 +1,12 @@
 use crate::{
     document::line_body,
-    search::Query,
+    search::{Query, SearchError},
     storage::{self, Fingerprint},
 };
 use regex::{Regex, RegexSet};
 use ropey::Rope;
 use std::{
+    fmt,
     fs::{self, File},
     io::{self, Read},
     ops::Range,
@@ -14,8 +15,36 @@ use std::{
 use walkdir::WalkDir;
 
 pub const HIT_LIMIT: usize = 1000;
-const CANCELLED: &str = "目录搜索已取消";
 const CONTEXT_CHARS: usize = 24;
+
+#[derive(Debug)]
+pub enum DirectoryError {
+    Search(SearchError),
+    InvalidFilter(regex::Error),
+    OpenFolder(io::Error),
+    ReadFolder(io::Error),
+    Cancelled,
+}
+
+impl From<SearchError> for DirectoryError {
+    fn from(error: SearchError) -> Self {
+        Self::Search(error)
+    }
+}
+
+impl fmt::Display for DirectoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Search(error) => error.fmt(f),
+            Self::InvalidFilter(error) => write!(f, "文件筛选无效：{error}"),
+            Self::OpenFolder(error) => write!(f, "无法打开目录：{error}"),
+            Self::ReadFolder(error) => write!(f, "无法读取目录：{error}"),
+            Self::Cancelled => f.write_str("目录搜索已取消"),
+        }
+    }
+}
+
+impl std::error::Error for DirectoryError {}
 
 #[derive(Clone)]
 pub struct Hit {
@@ -116,14 +145,12 @@ pub fn scan(
     query: &Query,
     filter: &str,
     cancelled: impl Fn() -> bool,
-) -> Result<Results, String> {
+) -> Result<Results, DirectoryError> {
     let regex = query.compile()?;
-    let filter = Filter::new(filter).map_err(|e| format!("文件筛选无效：{e}"))?;
-    let root = root
-        .canonicalize()
-        .map_err(|e| format!("无法打开目录：{e}"))?;
+    let filter = Filter::new(filter).map_err(DirectoryError::InvalidFilter)?;
+    let root = root.canonicalize().map_err(DirectoryError::OpenFolder)?;
     // Surface root enumeration errors even if no entries can be searched.
-    fs::read_dir(&root).map_err(|e| format!("无法读取目录：{e}"))?;
+    fs::read_dir(&root).map_err(DirectoryError::ReadFolder)?;
     let mut results = Results {
         root: root.clone(),
         hits: Vec::new(),
@@ -133,7 +160,7 @@ pub fn scan(
     let entries = WalkDir::new(&root).sort_by_file_name().into_iter();
     for entry in entries.filter_entry(|entry| entry.depth() == 0 || entry.file_name() != ".git") {
         if cancelled() {
-            return Err(CANCELLED.into());
+            return Err(DirectoryError::Cancelled);
         }
         let Ok(entry) = entry else {
             results.skipped += 1;
@@ -151,7 +178,9 @@ pub fn scan(
         }
         let bytes = match read(entry.path(), &cancelled) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(CANCELLED.into()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                return Err(DirectoryError::Cancelled);
+            }
             Err(_) => {
                 results.skipped += 1;
                 continue;
@@ -167,7 +196,7 @@ pub fn scan(
         }
     }
     if cancelled() {
-        return Err(CANCELLED.into());
+        return Err(DirectoryError::Cancelled);
     }
     Ok(results)
 }
@@ -179,7 +208,7 @@ fn append_hits(
     text: &str,
     regex: &Regex,
     cancelled: &impl Fn() -> bool,
-) -> Result<bool, String> {
+) -> Result<bool, DirectoryError> {
     let mut matches = regex.find_iter(text).peekable();
     if matches.peek().is_none() {
         return Ok(false);
@@ -189,7 +218,7 @@ fn append_hits(
     let mut last_line = None;
     for found in matches {
         if cancelled() {
-            return Err(CANCELLED.into());
+            return Err(DirectoryError::Cancelled);
         }
         if results.hits.len() == HIT_LIMIT {
             return Ok(true);
@@ -253,7 +282,7 @@ impl Hit {
         rope: &Rope,
         query: &Query,
         cancelled: impl Fn() -> bool,
-    ) -> Result<Option<Range<usize>>, String> {
+    ) -> Result<Option<Range<usize>>, DirectoryError> {
         let regex = query.compile()?;
         let text = rope.to_string();
         let mut same_context = None;
@@ -265,7 +294,7 @@ impl Hit {
         let after = self.after.chars().count();
         for found in regex.find_iter(&text) {
             if cancelled() {
-                return Err(CANCELLED.into());
+                return Err(DirectoryError::Cancelled);
             }
             if blake3::hash(found.as_str().as_bytes()) != self.matched {
                 continue;
@@ -300,7 +329,7 @@ impl Hit {
             }
         }
         if cancelled() {
-            return Err(CANCELLED.into());
+            return Err(DirectoryError::Cancelled);
         }
         Ok(if line_count == 1 {
             same_line

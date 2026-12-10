@@ -623,6 +623,7 @@ impl View {
         prefs: &Settings,
         language: &'static Language,
         focus: bool,
+        editor_label: &str,
     ) -> Response {
         self.font = Some((
             ui.font_system().clone(),
@@ -633,7 +634,7 @@ impl View {
             .ime()
             .keys(EXTRA_KEYS)
             .aria_role(Role::MultilineTextInput)
-            .aria_label("文本编辑区")
+            .aria_label(editor_label)
             .paint(|p| self.draw(p, doc, prefs, language));
         if focus {
             ui.focus(&editor);

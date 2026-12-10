@@ -42,6 +42,8 @@ $exe = (Resolve-Path -LiteralPath $Binary).Path
 $scratch = [IO.Directory]::CreateTempSubdirectory('joytext-smoke-').FullName
 $profileDir = Join-Path $scratch 'config'
 $sample = Join-Path $scratch 'sample.txt'
+$null = New-Item -ItemType Directory -Path $profileDir
+[IO.File]::WriteAllText((Join-Path $profileDir 'settings.json'), '{"language":"zh-Hans"}')
 [IO.File]::WriteAllText($sample, "原始记录一行中有两个记录。")
 
 function Wait-For([scriptblock]$Check, [string]$Description) {

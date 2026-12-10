@@ -22,6 +22,7 @@ iconset="$stage/JoyText.iconset"
 mkdir -p "$contents/MacOS" "$contents/Resources" "$iconset"
 install -m 755 "$target_dir/$host_target/release/joytext" "$contents/MacOS/joytext"
 cp packaging/macos/Info.plist "$contents/Info.plist"
+install -m 644 packaging/THIRD-PARTY-NOTICES.md "$contents/Resources/THIRD-PARTY-NOTICES.md"
 plutil -insert CFBundleShortVersionString -string "$version" "$contents/Info.plist"
 plutil -insert CFBundleVersion -string "$version" "$contents/Info.plist"
 

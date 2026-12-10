@@ -281,7 +281,7 @@ fn directory_search_can_cancel_during_read_and_caps_results() {
             checks.set(checks.get() + 1);
             checks.get() >= 5
         }),
-        Err(message) if message.contains("取消")
+        Err(directory::DirectoryError::Cancelled)
     ));
     let found = directory::scan(root.path(), &query, "", || false).unwrap();
     assert_eq!(found.hits.len(), directory::HIT_LIMIT);
@@ -426,4 +426,137 @@ fn code_highlighting_tracks_multiline_comments_and_strings() {
             "{path}"
         );
     }
+}
+
+#[test]
+fn extended_syntax_detects_extensions_and_special_filenames_and_colors_tokens() {
+    use joytext::syntax::{self, Token};
+    use std::{collections::HashSet, path::Path};
+
+    let distinct: HashSet<_> = syntax::LANGUAGES
+        .iter()
+        .map(|language| language.name)
+        .collect();
+    assert!(distinct.len() >= 42);
+    assert_eq!(distinct.len(), syntax::LANGUAGES.len());
+
+    for (path, language, line, sample, token) in [
+        ("main.GO", "Go", "package main", "package", Token::Keyword),
+        ("Program.cs", "C#", "return 42;", "42", Token::Number),
+        ("src/lib.swift", "Swift", "let n = 42", "42", Token::Number),
+        (
+            "index.html",
+            "HTML",
+            "<main>é</main>",
+            "main",
+            Token::Keyword,
+        ),
+        (
+            "template.TSX",
+            "TypeScript (TSX)",
+            "const tag = <div />;",
+            "div",
+            Token::Keyword,
+        ),
+        ("config.svg", "XML", "<svg></svg>", "svg", Token::Keyword),
+        (
+            "readme.adoc",
+            "AsciiDoc",
+            "= Heading",
+            "Heading",
+            Token::Heading,
+        ),
+        (
+            "Dockerfile.prod",
+            "Dockerfile",
+            "FROM debian:12",
+            "FROM",
+            Token::Keyword,
+        ),
+        (
+            "Containerfile",
+            "Dockerfile",
+            "# build image",
+            "#",
+            Token::Comment,
+        ),
+        (
+            "CMakeLists.txt",
+            "CMake",
+            "# Build the editor",
+            "#",
+            Token::Comment,
+        ),
+        (
+            "settings/.env.staging.local",
+            "Dotenv",
+            "NAME=\"文本\"",
+            "文本",
+            Token::String,
+        ),
+        (
+            "theme/.editorconfig",
+            "INI",
+            "# Configure indentation",
+            "#",
+            Token::Comment,
+        ),
+        ("Gemfile", "Ruby", "gem 'rack'", "'rack'", Token::String),
+        ("Cargo.lock", "TOML", "# generated", "#", Token::Comment),
+    ] {
+        let detected = syntax::detect(Some(Path::new(path)));
+        assert_eq!(detected.name, language, "{path}");
+        let spans = syntax::tokens(line, detected);
+        assert!(
+            spans
+                .iter()
+                .any(|(range, kind)| *kind == token && line[range.clone()].contains(sample)),
+            "{path}: {spans:?}"
+        );
+        assert!(
+            spans
+                .windows(2)
+                .all(|pair| pair[0].0.end <= pair[1].0.start),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        syntax::detect(Some(Path::new("data.unknown"))),
+        &syntax::PLAIN
+    );
+}
+
+#[test]
+fn grammar_fences_keep_multiline_state_across_random_access_and_undo() {
+    use joytext::syntax::{MARKDOWN, SyntaxCache, Token};
+
+    let source = "~~~Go caption\n/* open\n".to_owned()
+        + &"内部 👩‍🚀\n".repeat(97)
+        + "*/ var n = 42\n~~~\n# Heading";
+    let mut doc = Document::new(&source, Encoding::Utf8);
+    let mut cache = SyntaxCache::default();
+    cache.update(&doc, &MARKDOWN);
+    let tokens = |cache: &mut SyntaxCache, doc: &Document, line| {
+        let text = doc.line_body(line).to_string();
+        cache
+            .tokens(line, &text, &MARKDOWN)
+            .into_iter()
+            .map(|(span, kind)| (text[span].to_owned(), kind))
+            .collect::<Vec<_>>()
+    };
+    assert!(tokens(&mut cache, &doc, 99).contains(&("42".into(), Token::Number)));
+    assert_eq!(
+        tokens(&mut cache, &doc, 34),
+        [("内部 👩‍🚀".into(), Token::Comment)]
+    );
+    assert_eq!(tokens(&mut cache, &doc, 97)[0].1, Token::Comment);
+    assert_eq!(tokens(&mut cache, &doc, 101)[0].1, Token::Heading);
+
+    let at = doc.at_line_column(63, 0);
+    doc.replace(at..at, "*/ ");
+    cache.update(&doc, &MARKDOWN);
+    assert!(tokens(&mut cache, &doc, 97).is_empty());
+    doc.undo();
+    cache.update(&doc, &MARKDOWN);
+    assert_eq!(tokens(&mut cache, &doc, 97)[0].1, Token::Comment);
 }

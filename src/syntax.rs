@@ -2,7 +2,9 @@ use pulldown_cmark::{Event, Options, Parser, Tag};
 use std::{collections::BTreeMap, ops::Range, path::Path};
 
 mod cache;
+mod grammars;
 pub use cache::SyntaxCache;
+use grammars::GRAMMAR_LANGUAGES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Language {
@@ -10,6 +12,9 @@ pub struct Language {
     pub extensions: &'static [&'static str],
     pub comment: &'static str,
     pub keywords: &'static str,
+    grammar: Option<&'static str>,
+    filenames: &'static [&'static str],
+    aliases: &'static [&'static str],
 }
 
 pub const PLAIN: Language = Language {
@@ -17,97 +22,170 @@ pub const PLAIN: Language = Language {
     extensions: &[],
     comment: "",
     keywords: "",
+    grammar: None,
+    filenames: &[],
+    aliases: &["text", "plaintext"],
 };
 pub const MARKDOWN: Language = Language {
     name: "Markdown",
     extensions: &["md", "markdown", "mdown", "mkd"],
     comment: "",
     keywords: "",
+    aliases: &[],
+    ..PLAIN
 };
-pub const LANGUAGES: &[Language] = &[
+const BUILTIN_LANGUAGES: &[Language] = &[
     MARKDOWN,
     Language {
         name: "Rust",
         extensions: &["rs"],
         comment: "//",
         keywords: "as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while",
+        aliases: &["rust"],
+        ..PLAIN
     },
     Language {
         name: "Python",
-        extensions: &["py", "pyw"],
+        extensions: &["py", "pyw", "pyi"],
         comment: "#",
         keywords: "and as assert async await break class continue def del elif else except False finally for from global if import in is lambda None nonlocal not or pass raise return True try while with yield",
+        aliases: &["python", "python3"],
+        filenames: &["SConstruct", "SConscript"],
+        ..PLAIN
     },
     Language {
         name: "JavaScript / TypeScript",
-        extensions: &["js", "ts", "jsx", "tsx", "mjs", "cjs", "mts", "cts"],
+        extensions: &["js", "ts", "mjs", "cjs", "mts", "cts"],
         comment: "//",
         keywords: "as async await break case catch class const continue default else enum export extends false for from function if implements import in interface let new null of return static switch this throw true try type typeof undefined var while yield",
+        aliases: &["javascript", "typescript", "node"],
+        filenames: &[".eslintrc.js", "Jakefile"],
+        ..PLAIN
     },
     Language {
         name: "C / C++",
         extensions: &["c", "cc", "cpp", "cxx", "h", "hpp", "hxx"],
         comment: "//",
         keywords: "auto bool break case char class const constexpr continue default do double else enum extern false float for if include int long namespace new nullptr private public return short signed sizeof static struct switch template true typedef unsigned using virtual void while",
+        aliases: &["c++"],
+        ..PLAIN
     },
     Language {
         name: "JSON",
         extensions: &["json", "jsonl"],
         comment: "",
         keywords: "true false null",
+        ..PLAIN
     },
     Language {
         name: "TOML",
         extensions: &["toml"],
         comment: "#",
         keywords: "true false",
+        filenames: &["Pipfile", "Cargo.lock", "poetry.lock", "uv.lock"],
+        ..PLAIN
     },
     Language {
         name: "YAML",
         extensions: &["yaml", "yml"],
         comment: "#",
         keywords: "true false null yes no",
+        filenames: &[".clang-format", ".clang-tidy", ".pre-commit-config"],
+        ..PLAIN
     },
     Language {
         name: "Shell",
         extensions: &["sh", "bash", "zsh"],
         comment: "#",
         keywords: "case do done echo elif else esac exit export fi for function if in local return then until while",
+        filenames: &[
+            ".bashrc",
+            ".bash_profile",
+            ".zshrc",
+            ".zprofile",
+            ".profile",
+            "PKGBUILD",
+        ],
+        aliases: &["shell", "shell-script", "posix"],
+        ..PLAIN
     },
 ];
 
-pub fn detect(path: Option<&Path>) -> &'static Language {
-    let ext = path
-        .and_then(Path::extension)
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    by_extension(ext)
+pub const LANGUAGES: &[Language] = &{
+    let mut result = [PLAIN; BUILTIN_LANGUAGES.len() + GRAMMAR_LANGUAGES.len()];
+    let mut i = 0;
+    while i < result.len() {
+        result[i] = if i < BUILTIN_LANGUAGES.len() {
+            BUILTIN_LANGUAGES[i]
+        } else {
+            GRAMMAR_LANGUAGES[i - BUILTIN_LANGUAGES.len()]
+        };
+        i += 1;
+    }
+    result
+};
+
+impl Language {
+    pub fn matches_query(&self, query: &str) -> bool {
+        let query = query.strip_prefix('.').unwrap_or(query);
+        std::iter::once(self.name)
+            .chain(
+                self.extensions
+                    .iter()
+                    .chain(self.filenames)
+                    .chain(self.aliases)
+                    .copied(),
+            )
+            .any(|value| value.to_ascii_lowercase().contains(query))
+    }
 }
 
-fn by_extension(ext: &str) -> &'static Language {
-    LANGUAGES
-        .iter()
-        .find(|l| l.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)))
-        .unwrap_or(&PLAIN)
+pub fn detect(path: Option<&Path>) -> &'static Language {
+    let name = path
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str());
+    let ext = path
+        .and_then(Path::extension)
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default();
+    let matches = |choices: &[&str], value| choices.iter().any(|s| s.eq_ignore_ascii_case(value));
+    name.and_then(|name| {
+        LANGUAGES
+            .iter()
+            .find(|language| matches(language.filenames, name))
+            .or_else(|| {
+                let name = name.to_ascii_lowercase();
+                if name.starts_with("dockerfile.") || name.starts_with("containerfile.") {
+                    Some(fence_language("dockerfile"))
+                } else if name.starts_with(".env.") {
+                    Some(fence_language("dotenv"))
+                } else {
+                    None
+                }
+            })
+    })
+    .or_else(|| {
+        LANGUAGES
+            .iter()
+            .find(|language| matches(language.extensions, ext))
+    })
+    .unwrap_or(&PLAIN)
 }
 
 fn fence_language(info: &str) -> &'static Language {
     let name = info.split_ascii_whitespace().next().unwrap_or("");
-    let ext = match name.to_ascii_lowercase().as_str() {
-        "rust" => "rs",
-        "python" | "python3" => "py",
-        "javascript" | "node" => "js",
-        "typescript" => "ts",
-        "c++" => "cpp",
-        "shell" | "shell-script" => "sh",
-        _ => name,
-    };
-    let language = by_extension(ext);
-    if language == &MARKDOWN {
-        &PLAIN
-    } else {
-        language
-    }
+    LANGUAGES
+        .iter()
+        .find(|language| {
+            language != &&MARKDOWN
+                && (language.name.eq_ignore_ascii_case(name)
+                    || language
+                        .extensions
+                        .iter()
+                        .chain(language.aliases)
+                        .any(|alias| alias.eq_ignore_ascii_case(name)))
+        })
+        .unwrap_or(&PLAIN)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -125,10 +203,11 @@ pub enum Token {
 
 type Spans = Vec<(Range<usize>, Token)>;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 struct State {
     code: CodeState,
     fence: Option<Fence>,
+    grammar: Option<Box<grammars::GrammarState>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -162,7 +241,7 @@ fn lex_line(text: &str, language: &Language, state: &mut State, spans: Option<&m
         return;
     }
     if language != &MARKDOWN {
-        code_line(text, language, &mut state.code, spans);
+        highlight_code(text, language, state, spans);
         return;
     }
 
@@ -182,7 +261,7 @@ fn lex_line(text: &str, language: &Language, state: &mut State, spans: Option<&m
                     spans.push((0..text.len(), Token::Code));
                 }
             } else {
-                code_line(text, fence.language, &mut state.code, spans);
+                highlight_code(text, fence.language, state, spans);
             }
             return;
         }
@@ -200,6 +279,14 @@ fn lex_line(text: &str, language: &Language, state: &mut State, spans: Option<&m
     }
     if let Some(spans) = spans {
         spans.push((0..text.len(), Token::Marker));
+    }
+}
+
+fn highlight_code(text: &str, language: &Language, state: &mut State, spans: Option<&mut Spans>) {
+    if let Some(grammar) = language.grammar {
+        grammars::highlight(text, grammar, &mut state.grammar, spans);
+    } else {
+        code_line(text, language, &mut state.code, spans);
     }
 }
 

@@ -1,3 +1,4 @@
+use super::i18n::InterfaceLanguage;
 use cpui::Appearance;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -33,6 +34,7 @@ pub struct Settings {
     pub font_size: u16,
     pub tab_width: usize,
     pub mode: Mode,
+    pub language: InterfaceLanguage,
     pub recent: Vec<PathBuf>,
 }
 
@@ -44,6 +46,7 @@ impl Default for Settings {
             font_size: 15,
             tab_width: 4,
             mode: Mode::System,
+            language: InterfaceLanguage::System,
             recent: vec![],
         }
     }

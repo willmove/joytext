@@ -1,10 +1,11 @@
 use super::{
     Editor, Panel,
+    i18n::{InterfaceLanguage, Message as M},
     worker::{DirectoryAction, DirectoryOutcome, DirectoryTask, Job},
 };
 use cpui::{FileDialog, FileDialogOutcome, IconName, Key, Ui};
 use joytext::{
-    directory::{Hit, Results},
+    directory::{DirectoryError, Hit, Results},
     search::Query,
     storage,
 };
@@ -32,7 +33,7 @@ pub(super) struct DirectoryPanel {
     selected_root: Option<PathBuf>,
     generation: Arc<AtomicU64>,
     scanning: bool,
-    status: String,
+    status: Option<Result<M, DirectoryError>>,
     results: Option<Results>,
     page: usize,
     pending: Option<(PathBuf, Hit)>,
@@ -43,7 +44,7 @@ impl DirectoryPanel {
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.pending = None;
         if self.scanning {
-            self.status = "扫描已取消".into();
+            self.status = Some(Ok(M::ScanCanceled));
         }
         self.scanning = false;
     }
@@ -51,8 +52,33 @@ impl DirectoryPanel {
     fn clear(&mut self) {
         self.cancel();
         self.results = None;
-        self.status.clear();
+        self.status = None;
         self.page = 0;
+    }
+
+    fn status(&self, language: InterfaceLanguage) -> String {
+        match &self.status {
+            Some(Ok(message)) => language.text(*message).into(),
+            Some(Err(error)) => language.directory_error(error),
+            None => match &self.results {
+                Some(results) => {
+                    let key = if results.truncated {
+                        M::TruncatedMatches
+                    } else {
+                        M::MatchCount
+                    };
+                    let count = language.format(key, &[&results.hits.len()]).to_string();
+                    if results.skipped > 0 {
+                        language
+                            .format(M::Skipped, &[&count, &results.skipped])
+                            .to_string()
+                    } else {
+                        count
+                    }
+                }
+                None => String::new(),
+            },
+        }
     }
 
     fn root(&self) -> PathBuf {
@@ -106,13 +132,16 @@ impl Editor {
                 }
             }
             Some(FileDialogOutcome::Unavailable) => {
-                self.directory.status = "系统目录选择器不可用，请输入路径".into();
+                self.directory.status = Some(Ok(M::FolderDialogUnavailable));
             }
             _ => {}
         }
     }
 
     pub(super) fn directory_panel(&mut self, ui: &mut Ui<'_>) {
+        let locale = self.locale;
+        let t = |key| locale.text(key);
+        let status = self.directory.status(locale);
         let old = self.directory.fields.clone();
         let mut close = false;
         let mut choose = false;
@@ -126,18 +155,18 @@ impl Editor {
                 let root = ui
                     .text_input(&mut panel.fields.root)
                     .small()
-                    .placeholder("目录路径")
-                    .aria_label("搜索目录")
+                    .placeholder(t(M::FolderPath))
+                    .aria_label(t(M::SearchFolderLabel))
                     .response();
                 submit |= root.submitted();
-                choose = ui.button("选择目录…").small().clicked();
+                choose = ui.button(t(M::ChooseFolder)).small().clicked();
                 close = ui
-                    .button("关闭目录搜索")
+                    .button(t(M::CloseFolderSearch))
                     .icon(IconName::Close)
                     .icon_only()
                     .small()
                     .ghost()
-                    .tooltip("关闭栏 (Esc)")
+                    .tooltip(t(M::ClosePanel))
                     .clicked();
             });
             ui.row().w_fill().gap(6).items_center().children(|ui| {
@@ -145,8 +174,8 @@ impl Editor {
                     .text_input(&mut panel.fields.query.pattern)
                     .small()
                     .icon(IconName::Search)
-                    .placeholder("查找内容")
-                    .aria_label("目录查找内容")
+                    .placeholder(t(M::Query))
+                    .aria_label(t(M::DirectoryQuery))
                     .response();
                 if focus {
                     ui.focus(&input);
@@ -156,32 +185,32 @@ impl Editor {
                     .text_input(&mut panel.fields.filter)
                     .small()
                     .w(157)
-                    .placeholder("例如 *.rs, *.toml")
-                    .aria_label("文件筛选")
+                    .placeholder(t(M::FilterExample))
+                    .aria_label(t(M::FileFilter))
                     .response();
                 submit |= input.submitted() || filter.submitted();
                 if panel.scanning {
-                    cancel = ui.button("取消扫描").small().clicked();
+                    cancel = ui.button(t(M::CancelScan)).small().clicked();
                 } else {
-                    submit |= ui.button("搜索目录").small().primary().clicked();
+                    submit |= ui.button(t(M::ScanFolder)).small().primary().clicked();
                 }
             });
             ui.row().w_fill().gap(12).items_center().children(|ui| {
-                ui.checkbox(&mut panel.fields.query.case_sensitive, "区分大小写");
-                ui.checkbox(&mut panel.fields.query.whole_word, "全词");
-                ui.checkbox(&mut panel.fields.query.regex, "正则");
-                ui.text(&panel.status)
+                ui.checkbox(&mut panel.fields.query.case_sensitive, t(M::MatchCase));
+                ui.checkbox(&mut panel.fields.query.whole_word, t(M::WholeWord));
+                ui.checkbox(&mut panel.fields.query.regex, t(M::Regex));
+                ui.text(&status)
                     .text_sm()
                     .w_fill()
                     .truncate()
-                    .tooltip(&panel.status);
+                    .tooltip(&status);
             });
             if let Some(results) = &panel.results {
                 let pages = results.hits.len().div_ceil(PAGE_SIZE);
                 if pages > 1 {
                     ui.row().gap(8).items_center().children(|ui| {
                         if ui
-                            .button("上一页")
+                            .button(t(M::PreviousPage))
                             .small()
                             .disabled(panel.page == 0)
                             .clicked()
@@ -189,14 +218,14 @@ impl Editor {
                             panel.page -= 1;
                         }
                         if ui
-                            .button("下一页")
+                            .button(t(M::NextPage))
                             .small()
                             .disabled(panel.page + 1 == pages)
                             .clicked()
                         {
                             panel.page += 1;
                         }
-                        ui.text(format_args!("第 {} / {} 页", panel.page + 1, pages))
+                        ui.text(locale.format(M::PageIndex, &[&(panel.page + 1), &pages]))
                             .text_sm();
                     });
                 }
@@ -244,7 +273,7 @@ impl Editor {
             panel.clear();
         }
         if choose {
-            let mut dialog = FileDialog::open_folder().title("选择搜索目录");
+            let mut dialog = FileDialog::open_folder().title(t(M::SelectSearchDirectory));
             let root = panel.root();
             if root.is_absolute() {
                 dialog = dialog.directory(root);
@@ -252,7 +281,7 @@ impl Editor {
             ui.show_file_dialog("directory-root", dialog);
         } else if cancel {
             panel.clear();
-            panel.status = "扫描已取消".into();
+            panel.status = Some(Ok(M::ScanCanceled));
         } else if submit {
             self.scan_directory(ui);
         } else if let Some(index) = selected
@@ -280,11 +309,11 @@ impl Editor {
         self.directory.clear();
         let root = self.directory.root();
         if root.as_os_str().is_empty() {
-            self.directory.status = "请选择或输入搜索目录".into();
+            self.directory.status = Some(Ok(M::EnterSearchDirectory));
             return;
         }
         if self.directory.fields.query.pattern.is_empty() {
-            self.directory.status = "请输入查找内容".into();
+            self.directory.status = Some(Ok(M::EnterQuery));
             return;
         }
         if self.directory_task(
@@ -295,7 +324,7 @@ impl Editor {
             },
         ) {
             self.directory.scanning = true;
-            self.directory.status = "正在扫描目录…".into();
+            self.directory.status = Some(Ok(M::Scanning));
         }
     }
 
@@ -308,11 +337,19 @@ impl Editor {
                 if !self.opening.contains(&path) {
                     self.finish_directory_open(ui, &path);
                     if self.by_path(&path).is_none() {
-                        self.notice = "此路径正在保存，请稍后再选择搜索结果".into();
+                        self.notice = self.locale.text(M::WaitForSave).into();
                     }
                 }
             }
-            Err(e) => self.notice = format!("打开 {} 失败：{e}", path.display()),
+            Err(e) => {
+                self.notice = self
+                    .locale
+                    .format(
+                        M::OpenFailed,
+                        &[&path.display(), &self.locale.storage_error(&e)],
+                    )
+                    .to_string()
+            }
         }
     }
 
@@ -348,7 +385,7 @@ impl Editor {
         tab.doc.select(range.start, range.end);
         tab.view.reveal = true;
         self.focus_editor = true;
-        self.notice = "已定位目录搜索匹配".into();
+        self.notice = self.locale.text(M::LocatedMatch).into();
     }
 
     pub(super) fn directory_complete(&mut self, serial: u64, outcome: DirectoryOutcome) {
@@ -360,19 +397,10 @@ impl Editor {
                 self.directory.scanning = false;
                 match result {
                     Ok(results) => {
-                        let mut status = if results.truncated {
-                            format!("显示前 {} 处匹配", results.hits.len())
-                        } else {
-                            format!("{} 处匹配", results.hits.len())
-                        };
-                        if results.skipped > 0 {
-                            status
-                                .push_str(&format!("，跳过 {} 个无法读取的条目", results.skipped));
-                        }
-                        self.directory.status = status;
+                        self.directory.status = None;
                         self.directory.results = Some(results);
                     }
-                    Err(e) => self.directory.status = e,
+                    Err(e) => self.directory.status = Some(Err(e)),
                 }
             }
             DirectoryOutcome::Jump {
@@ -385,13 +413,13 @@ impl Editor {
                     return;
                 }
                 if tab.doc.revision() != revision {
-                    self.notice = "文档已更改，请再次选择搜索结果".into();
+                    self.notice = self.locale.text(M::DocumentChanged).into();
                     return;
                 }
                 match result {
                     Ok(Some(range)) => self.select_directory_match(range),
-                    Ok(None) => self.notice = "匹配已失效或位置不唯一，请重新搜索".into(),
-                    Err(e) => self.notice = e,
+                    Ok(None) => self.notice = self.locale.text(M::StaleMatch).into(),
+                    Err(e) => self.notice = self.locale.directory_error(&e),
                 }
             }
         }

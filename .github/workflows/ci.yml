@@ -6,45 +6,73 @@ permissions:
 
 jobs:
   desktop:
+    name: ${{ matrix.platform }} ${{ matrix.arch }}
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        include:
+          - { os: windows-latest, platform: windows, arch: x64 }
+          - { os: windows-11-arm, platform: windows, arch: arm64 }
+          - { os: macos-latest, platform: macos, arch: arm64 }
+          - { os: macos-15-intel, platform: macos, arch: x86_64 }
+          - { os: ubuntu-22.04, platform: linux, arch: x86_64 }
+          - { os: ubuntu-22.04-arm, platform: linux, arch: aarch64 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Install Linux fonts and desktop libraries
+      - name: Install Linux build and desktop test dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y fonts-dejavu-core fonts-noto-cjk fonts-noto-color-emoji libfontconfig-dev libxkbcommon-dev libx11-dev
+          sudo apt-get install -y desktop-file-utils dpkg-dev jq weston \
+            fonts-dejavu-core fonts-noto-cjk fonts-noto-color-emoji \
+            libfontconfig-dev libxkbcommon-dev libx11-dev
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --all-targets
-      - run: cargo build --locked --release
-        if: runner.os != 'macOS'
-      - name: Build and verify the macOS app bundle
+      - name: Build and package Windows
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --locked --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive -Path target/release/joytext.exe,packaging/THIRD-PARTY-NOTICES.md -DestinationPath JoyText-windows-${{ matrix.arch }}.zip
+      - name: Build, verify and archive macOS
         if: runner.os == 'macOS'
-        run: ./scripts/bundle-macos.sh
-      - name: Package Windows x64
-        if: runner.os == 'Windows' && github.ref == 'refs/heads/main'
         run: |
-          Compress-Archive -Path target/release/joytext.exe -DestinationPath JoyText-windows-x64.zip
-      - name: Package Linux x86_64
-        if: runner.os == 'Linux' && github.ref == 'refs/heads/main'
-        run: tar -czf JoyText-linux-x86_64.tar.gz -C target/release joytext
-      - name: Package macOS ARM64
-        if: runner.os == 'macOS' && github.ref == 'refs/heads/main'
+          ./scripts/bundle-macos.sh
+          lipo target/macos/JoyText.app/Contents/MacOS/joytext -verify_arch ${{ matrix.arch }}
+          ditto -c -k --keepParent target/macos/JoyText.app JoyText-macos-${{ matrix.arch }}.zip
+      - name: Build AppImage, Debian package and Linux archive
+        if: runner.os == 'Linux'
+        run: ./scripts/bundle-linux.sh .
+      - name: Smoke test the AppImage on Ubuntu Wayland
+        if: runner.os == 'Linux'
+        run: ./scripts/smoke-linux.sh wayland "./JoyText-linux-${{ matrix.arch }}.AppImage"
+      - name: Install and smoke test the package on Debian X11
+        if: runner.os == 'Linux'
+        env:
+          PACKAGE_ARCH: ${{ matrix.arch }}
         run: |
-          lipo target/macos/JoyText.app/Contents/MacOS/joytext -verify_arch arm64
-          ditto -c -k --keepParent target/macos/JoyText.app JoyText-macos-arm64.zip
+          docker run --rm -v "$PWD:/joytext:ro" -w /joytext -e PACKAGE_ARCH debian:12-slim bash -euxc '
+            apt-get update
+            apt-get install -y --no-install-recommends xvfb xauth xdotool fonts-dejavu-core \
+              "./JoyText-linux-$PACKAGE_ARCH.deb"
+            xvfb-run -a ./scripts/smoke-linux.sh x11 /usr/bin/joytext
+          '
+      - name: Smoke test the AppImage on Arch Linux Wayland
+        if: runner.os == 'Linux' && matrix.arch == 'x86_64'
+        run: |
+          docker run --rm -v "$PWD:/joytext:ro" -w /joytext archlinux:base bash -euxc '
+            pacman -Syu --noconfirm --needed weston fontconfig ttf-dejavu libxkbcommon
+            ./scripts/smoke-linux.sh wayland ./JoyText-linux-x86_64.AppImage
+          '
       - uses: actions/upload-artifact@v7
         if: github.ref == 'refs/heads/main'
         with:
-          name: JoyText-${{ runner.os }}
-          path: JoyText-*
+          name: JoyText-${{ matrix.platform }}-${{ matrix.arch }}
+          path: JoyText-${{ matrix.platform }}-${{ matrix.arch }}.*
           if-no-files-found: error
           retention-days: 7

@@ -1,6 +1,6 @@
 use super::*;
 use cpui::{
-    App, Context, FrameOutput, Key, Offscreen, Shortcut, Window,
+    App, Context, FrameOutput, Key, Locale, Offscreen, Shortcut, Window,
     accesskit::{Action as AccessAction, ActionRequest, TreeId},
 };
 use std::time::{Duration, Instant};
@@ -16,7 +16,15 @@ impl Desktop {
         ctx.set_locale(Locale::zh_cn());
         ctx.set_keymap(commands::keymap());
         let mut desktop = Self {
-            app: Editor::new(Settings::default(), None, vec![], String::new()),
+            app: Editor::new(
+                Settings {
+                    language: InterfaceLanguage::SimplifiedChinese,
+                    ..Settings::default()
+                },
+                None,
+                vec![],
+                String::new(),
+            ),
             ctx,
             screen: Offscreen::new(860.0, 520.0, 1.0).unwrap(),
         };
@@ -649,4 +657,59 @@ fn pointer_adds_a_caret_at_the_visual_position_in_bidi_text() {
         d.app.tabs[0].doc.text(),
         "字Latin של字ום العربية 中文 e\u{301} 👩‍🚀"
     );
+}
+
+#[test]
+fn syntax_picker_can_find_a_grammar_by_extension_and_restore_detection() {
+    let mut d = Desktop::new();
+    d.click("格式");
+    d.click("语法高亮");
+    d.click("选择语法…");
+    d.type_text(".swift");
+    d.key(Key::Enter);
+    assert_eq!(d.app.tabs[0].language().name, "Swift");
+
+    d.click("格式");
+    d.click("语法高亮");
+    d.click("按文件类型自动识别");
+    assert!(d.app.tabs[0].language.is_none());
+}
+
+#[test]
+fn language_menu_updates_the_live_editor_and_saves_each_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("settings.json"), r#"{"wrap":true}"#).unwrap();
+    let old_prefs = Settings::read(dir.path()).unwrap();
+    assert_eq!(old_prefs.language, InterfaceLanguage::System);
+    assert!(old_prefs.wrap);
+
+    let mut d = Desktop::new();
+    d.app.config = Some(dir.path().to_owned());
+    d.app.tabs[0].doc.insert("Unsaved document");
+    for language in InterfaceLanguage::ALL {
+        let old = d.app.locale;
+        d.click(old.text(M::View));
+        d.click(old.text(M::InterfaceLanguage));
+        d.click(language.name(old));
+        assert_eq!(d.app.locale, language);
+        assert_eq!(Settings::read(dir.path()).unwrap().language, language);
+        assert_eq!(
+            d.app.tabs[0].title(language),
+            language.format(M::Untitled, &[&1]).to_string()
+        );
+
+        d.shortcut("mod-f");
+        let tree = d.ctx.accessibility();
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some(language.text(M::Query)))
+        );
+        d.key(Key::Escape);
+    }
+    d.shortcut("mod-w");
+    d.frame();
+    d.click("Cancelar");
+    assert!(d.app.closing.is_none());
+    assert_eq!(d.app.tabs[0].doc.text(), "Unsaved document");
 }

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=JoyText
+GenericName=Text Editor
+Comment=Edit text, source code, and Markdown
+Exec=joytext %F
+Icon=io.github.willmove.joytext
+Terminal=false
+Categories=Utility;TextEditor;
+MimeType=text/plain;text/markdown;
+StartupWMClass=io.github.willmove.joytext

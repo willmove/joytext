@@ -121,7 +121,7 @@ type Pending = Arc<Mutex<HashMap<PathBuf, Option<Draft>>>>;
 struct Writer {
     pending: Pending,
     notify: Option<mpsc::SyncSender<()>>,
-    errors: mpsc::Receiver<String>,
+    errors: mpsc::Receiver<io::Error>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -140,7 +140,7 @@ impl Writer {
                         None => remove(&path),
                     };
                     if let Err(e) = result {
-                        let _ = error.send(format!("更新崩溃恢复副本失败：{e}"));
+                        let _ = error.send(e);
                         waker.wake();
                     }
                 }
@@ -279,7 +279,7 @@ impl Recovery {
         let _ = writer.notify.as_ref().unwrap().try_send(());
     }
 
-    pub fn error(&self) -> Option<String> {
+    pub fn error(&self) -> Option<io::Error> {
         self.writer.as_ref()?.errors.try_iter().last()
     }
 }

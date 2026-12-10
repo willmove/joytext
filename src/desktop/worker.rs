@@ -1,8 +1,8 @@
 use cpui::Waker;
 use joytext::{
-    directory::{self, Hit, Results},
+    directory::{self, DirectoryError, Hit, Results},
     document::Snapshot,
-    search::{Matches, Query},
+    search::{Matches, Query, SearchError},
     storage::{self, Expected, Fingerprint, Loaded},
 };
 use ropey::Rope;
@@ -66,11 +66,11 @@ pub enum DirectoryAction {
 }
 
 pub enum DirectoryOutcome {
-    Scan(Result<Results, String>),
+    Scan(Result<Results, DirectoryError>),
     Jump {
         id: u64,
         revision: u64,
-        result: Result<Option<Range<usize>>, String>,
+        result: Result<Option<Range<usize>>, DirectoryError>,
     },
 }
 
@@ -84,7 +84,7 @@ pub enum Completion {
     },
     Searched {
         task: Box<SearchTask>,
-        result: Result<Arc<Matches>, String>,
+        result: Result<Arc<Matches>, SearchError>,
         updated: Option<Rope>,
     },
     Directory {

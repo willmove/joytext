@@ -16,6 +16,30 @@ JoyText 是使用 Rust 与 CPUI 构建的原生桌面文本编辑器。它使用
 
 [GitHub Release 下载](https://github.com/willmove/joytext/releases/tag/v0.1.0) · [中英文发布说明 / Release Notes](docs/releases/v0.1.0.md)
 
+## 从 main 下载最新构建
+
+打开最近一次成功的 Desktop checks，从页面底部的 Artifacts 下载对应架构，解开外层 ZIP。GitHub 登录后可下载最近 7 天的构建。[GitHub Actions 构建](https://github.com/willmove/joytext/actions/workflows/ci.yml?query=branch%3Amain)
+
+| 平台 | 架构 | 产物 |
+| --- | --- | --- |
+| Windows | x64、ARM64 | ZIP 内含 `joytext.exe` |
+| macOS | Apple Silicon、Intel | ZIP 内含临时签名的 `JoyText.app` |
+| Linux | x86_64、ARM64（aarch64） | AppImage、Debian 安装包 `.deb`、二进制压缩包 `.tar.gz` |
+
+### Linux 安装
+
+Ubuntu 22.04 或更新版本、Debian 12 或更新版本可用 `sudo apt install ./JoyText-linux-x86_64.deb` 安装，以便在应用菜单中启动。ARM64 使用 `JoyText-linux-aarch64.deb`。
+
+Omarchy / Arch Linux 等带图形会话的发行版可使用 AppImage。用 `uname -m` 查看架构，在下载目录运行：
+
+```sh
+image="JoyText-linux-$(uname -m).AppImage"
+chmod +x "$image"
+"./$image"
+```
+
+FUSE 无法挂载时，可运行 `"./$image" --appimage-extract-and-run`。AppImage 和二进制压缩包使用系统的 glibc（2.35 或更新）、Fontconfig、libxkbcommon 和桌面显示库。Omarchy 可在 Hyprland 会话中启动。纯 Wayland 下，剪贴板、输入法和拖放的已知限制记录在平台验收中。[AppImage 运行说明](https://docs.appimage.org/user-guide/run-appimages.html) · [Linux 桌面验收](docs/TESTING.md#linux-原生桌面验收)
+
 ## 从源码运行
 
 安装 Rust 1.98 或更新的稳定工具链。在项目目录运行以下命令，可以同时打开多个文件。
@@ -46,7 +70,13 @@ open target/macos/JoyText.app
 - 自动识别 UTF-8、UTF-8 BOM、带 BOM 的 UTF-16 LE/BE 和可无损往返的 GB18030。混合行尾及末尾空行按原样读写，也可以从“格式”菜单统一换行和转换编码。
 - 保存使用同目录临时文件和原子替换。磁盘内容发生变化时，编辑器保留本地编辑并提示另存。保存期间继续输入的内容会保持未保存状态。
 - 崩溃重启后自动打开已经写入恢复副本的未保存文档，包括未命名标签。恢复的内容仍需保存。保存或确认放弃后清理对应副本。
-- 内置 Rust、Python、JavaScript/TypeScript、C/C++、JSON、TOML、YAML 和 Shell 着色。可识别 Rust、C/C++、JavaScript/TypeScript 的块注释，以及 Rust 和 C++ 原始字符串、Python/TOML 三引号和 JavaScript/TypeScript 模板字符串等跨行结构。支持折行、行号、字号、制表宽度、浅色和深色外观。
+- 支持折行、行号、字号、制表宽度、浅色和深色外观。
+
+## 语法高亮与界面语言
+
+- 支持 78 种语法模式，涵盖 Rust、Python、JavaScript、TypeScript、JSX、TSX、C、C++、C#、Go、Java、Kotlin、Swift、Ruby、PHP、HTML、CSS、Vue、Svelte、SQL、JSON、TOML、YAML、Markdown 等。可按扩展名或 `Dockerfile`、`Makefile`、`.gitignore`、`.env` 等文件名自动识别。
+- “格式 → 语法高亮 → 选择语法…”可按名称、扩展名或文件名搜索，并为当前标签覆盖自动识别结果。
+- “视图 → 界面语言”提供 English · 简体中文 · 繁體中文 · 日本語 · 한국어 · Français · Deutsch · Español。切换即时生效并写入设置。默认跟随系统，系统语言未覆盖时回退到英语。
 
 ## Markdown 与帮助
 
@@ -86,7 +116,7 @@ search.find = mod-k
 
 `recovery/` 存放后台写入的未保存副本。强制中断时可恢复最近一次已完成写入的版本。
 
-为新语言着色，可以在语言表中增加扩展名、行注释前缀和关键字。增加应用命令时，注册稳定 ID、菜单项和默认按键，再在编辑器命令处理函数中实现操作。核心库可在无窗口的 Rust 程序中单独使用。[语言表](src/syntax.rs) · [命令表](src/desktop/commands.rs) · [文档 API](src/document.rs)
+可在语法目录中为 Two-Face 语法添加扩展名、文件名或别名。界面译文集中在多语言字典。增加应用命令时，注册稳定 ID、菜单项和默认按键，再在编辑器命令处理函数中实现操作。核心库可在无窗口的 Rust 程序中单独使用。[语法目录](src/syntax/grammars.rs) · [第三方许可](packaging/THIRD-PARTY-NOTICES.md) · [界面译文](src/desktop/i18n/messages.rs) · [命令表](src/desktop/commands.rs) · [文档 API](src/document.rs)
 
 ## 设计与验证
 

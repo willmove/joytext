@@ -2,6 +2,7 @@ use crate::document::{Document, Encoding, Snapshot};
 use encoding_rs::{GB18030, UTF_16BE, UTF_16LE};
 use std::{
     borrow::Cow,
+    fmt,
     fs::{self, File},
     io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
@@ -29,26 +30,65 @@ pub fn resolve(path: &Path) -> io::Result<PathBuf> {
         Err(err) if err.kind() == io::ErrorKind::NotFound && !path.is_symlink() => {
             let absolute = std::path::absolute(path)?;
             let parent = absolute.parent().ok_or(err)?;
-            Ok(parent
-                .canonicalize()?
-                .join(absolute.file_name().ok_or_else(|| invalid("需要文件名"))?))
+            Ok(parent.canonicalize()?.join(
+                absolute
+                    .file_name()
+                    .ok_or_else(|| invalid(StorageError::NeedFilename))?,
+            ))
         }
         Err(err) => Err(err),
     }
 }
 
-fn invalid(message: &str) -> io::Error {
+#[derive(Debug)]
+pub enum StorageError {
+    NeedFilename,
+    Utf32,
+    InvalidUtf8Bom,
+    InvalidUtf16Le,
+    InvalidUtf16Be,
+    Undecodable,
+    LossyEncoding,
+    BinaryFile,
+    CharacterNotEncodable,
+    MissingParent,
+    ReadOnlyFile,
+    ExternalChange,
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NeedFilename => "需要文件名",
+            Self::Utf32 => "此文件使用 UTF-32",
+            Self::InvalidUtf8Bom => "UTF-8 BOM 后含有无效字节",
+            Self::InvalidUtf16Le => "UTF-16 LE 内容损坏",
+            Self::InvalidUtf16Be => "UTF-16 BE 内容损坏",
+            Self::Undecodable => "无法按 UTF-8 或 GB18030 解码",
+            Self::LossyEncoding => "旧编码无法无损往返",
+            Self::BinaryFile => "含二进制控制字符，无法作为文本打开",
+            Self::CharacterNotEncodable => "所选编码无法表示文档中的字符",
+            Self::MissingParent => "缺少父目录",
+            Self::ReadOnlyFile => "目标文件为只读",
+            Self::ExternalChange => "磁盘文件已被其他程序修改，请另存为或重新打开",
+        })
+    }
+}
+
+impl std::error::Error for StorageError {}
+
+fn invalid(message: StorageError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 pub fn decode(bytes: &[u8]) -> io::Result<(Cow<'_, str>, Encoding)> {
     let (text, encoding) =
         if bytes.starts_with(&[0xff, 0xfe, 0, 0]) || bytes.starts_with(&[0, 0, 0xfe, 0xff]) {
-            return Err(invalid("此文件使用 UTF-32"));
+            return Err(invalid(StorageError::Utf32));
         } else if let Some(rest) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
             (
                 Cow::Borrowed(
-                    std::str::from_utf8(rest).map_err(|_| invalid("UTF-8 BOM 后含有无效字节"))?,
+                    std::str::from_utf8(rest).map_err(|_| invalid(StorageError::InvalidUtf8Bom))?,
                 ),
                 Encoding::Utf8Bom,
             )
@@ -56,14 +96,14 @@ pub fn decode(bytes: &[u8]) -> io::Result<(Cow<'_, str>, Encoding)> {
             (
                 UTF_16LE
                     .decode_without_bom_handling_and_without_replacement(rest)
-                    .ok_or_else(|| invalid("UTF-16 LE 内容损坏"))?,
+                    .ok_or_else(|| invalid(StorageError::InvalidUtf16Le))?,
                 Encoding::Utf16Le,
             )
         } else if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
             (
                 UTF_16BE
                     .decode_without_bom_handling_and_without_replacement(rest)
-                    .ok_or_else(|| invalid("UTF-16 BE 内容损坏"))?,
+                    .ok_or_else(|| invalid(StorageError::InvalidUtf16Be))?,
                 Encoding::Utf16Be,
             )
         } else if let Ok(text) = std::str::from_utf8(bytes) {
@@ -71,10 +111,10 @@ pub fn decode(bytes: &[u8]) -> io::Result<(Cow<'_, str>, Encoding)> {
         } else {
             let text = GB18030
                 .decode_without_bom_handling_and_without_replacement(bytes)
-                .ok_or_else(|| invalid("无法按 UTF-8 或 GB18030 解码"))?;
+                .ok_or_else(|| invalid(StorageError::Undecodable))?;
             // Some legacy byte sequences alias the same character. Open only lossless fallbacks.
             if GB18030.encode(&text).0.as_ref() != bytes {
-                return Err(invalid("旧编码无法无损往返"));
+                return Err(invalid(StorageError::LossyEncoding));
             }
             (text, Encoding::Gb18030)
         };
@@ -82,7 +122,7 @@ pub fn decode(bytes: &[u8]) -> io::Result<(Cow<'_, str>, Encoding)> {
         .bytes()
         .any(|b| b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n' | 0x0b | 0x0c | 0x1b))
     {
-        return Err(invalid("含二进制控制字符，无法作为文本打开"));
+        return Err(invalid(StorageError::BinaryFile));
     }
     Ok((text, encoding))
 }
@@ -124,7 +164,7 @@ pub fn encode(snapshot: &Snapshot, mut write: impl Write) -> io::Result<()> {
             Gb18030 => {
                 let (bytes, _, failed) = GB18030.encode(chunk);
                 if failed {
-                    return Err(invalid("所选编码无法表示文档中的字符"));
+                    return Err(invalid(StorageError::CharacterNotEncodable));
                 }
                 write.write_all(&bytes)?;
             }
@@ -149,12 +189,15 @@ pub fn save(path: &Path, expected: Expected, snapshot: &Snapshot) -> io::Result<
         },
         other => other,
     };
-    let mut temp = NamedTempFile::new_in(path.parent().ok_or_else(|| invalid("缺少父目录"))?)?;
+    let mut temp = NamedTempFile::new_in(
+        path.parent()
+            .ok_or_else(|| invalid(StorageError::MissingParent))?,
+    )?;
     if let Ok(metadata) = path.metadata() {
         if metadata.permissions().readonly() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "目标文件为只读",
+                StorageError::ReadOnlyFile,
             ));
         }
         temp.as_file().set_permissions(metadata.permissions())?;
@@ -180,9 +223,7 @@ pub fn save(path: &Path, expected: Expected, snapshot: &Snapshot) -> io::Result<
     match expected {
         Expected::Original(previous) => {
             if fingerprint(File::open(&path)?)? != previous {
-                return Err(io::Error::other(
-                    "磁盘文件已被其他程序修改，请另存为或重新打开",
-                ));
+                return Err(io::Error::other(StorageError::ExternalChange));
             }
             temp.persist(path)?;
         }

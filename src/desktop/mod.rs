@@ -1,6 +1,7 @@
 mod commands;
 mod directory;
 mod help;
+mod i18n;
 mod interface;
 mod line;
 mod recovery;
@@ -11,7 +12,8 @@ mod view;
 mod worker;
 
 use commands::Command;
-use cpui::{Color, FileDialog, FileDialogOutcome, Locale, Options, Theme, Ui};
+use cpui::{Color, FileDialog, FileDialogOutcome, Options, Theme, Ui};
+use i18n::{InterfaceLanguage, Message as M};
 use joytext::{
     document::Document,
     search::{Matches, Query},
@@ -21,6 +23,7 @@ use joytext::{
 use recovery::{Draft, Recovery, Restored};
 use settings::Settings;
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
@@ -43,6 +46,14 @@ struct Tab {
 }
 
 impl Tab {
+    fn title(&self, locale: InterfaceLanguage) -> Cow<'_, str> {
+        if self.name.is_empty() {
+            Cow::Owned(locale.format(M::Untitled, &[&self.id]).to_string())
+        } else {
+            Cow::Borrowed(&self.name)
+        }
+    }
+
     fn language(&self) -> &'static Language {
         self.language
             .unwrap_or_else(|| syntax::detect(self.file.as_ref().map(|(path, _)| path.as_path())))
@@ -77,6 +88,7 @@ pub struct Editor {
     active: usize,
     next_id: u64,
     prefs: Settings,
+    locale: InterfaceLanguage,
     config: Option<PathBuf>,
     recovery: Option<Recovery>,
     notice: String,
@@ -101,6 +113,8 @@ pub struct Editor {
     prompt: Option<u64>,
     discarded: Vec<(u64, u64)>,
     help: Option<Command>,
+    syntax_query: String,
+    focus_syntax: bool,
 }
 
 impl Editor {
@@ -109,16 +123,18 @@ impl Editor {
             .filter(|p| !p.is_empty())
             .map(PathBuf::from)
             .or_else(|| dirs::config_dir().map(|p| p.join("joytext")));
+        let system = InterfaceLanguage::System.resolve();
         let mut notice = String::new();
         let prefs = dir
             .as_deref()
             .map(Settings::read)
             .transpose()
             .unwrap_or_else(|e| {
-                notice = format!("读取设置失败：{e}");
+                notice = system.format(M::ReadSettings, &[&e]).to_string();
                 None
             })
             .unwrap_or_default();
+        let locale = prefs.language.resolve();
         let mut keymap = commands::keymap();
         if let Some(dir) = &dir {
             match fs::read_to_string(dir.join("keymap.conf")) {
@@ -126,11 +142,11 @@ impl Editor {
                     let (map, warnings) = keymap.with_overrides::<Command>(&text);
                     keymap = map;
                     if let Some(warning) = warnings.first() {
-                        notice = format!("快捷键配置：{warning}");
+                        notice = locale.format(M::KeymapWarning, &[warning]).to_string();
                     }
                 }
                 Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                    notice = format!("读取快捷键失败：{e}")
+                    notice = locale.format(M::ReadKeymap, &[&e]).to_string()
                 }
                 _ => {}
             }
@@ -138,7 +154,7 @@ impl Editor {
         let options = Options::new("JoyText")
             .size(1060, 710)
             .min_size(560, 360)
-            .locale(Locale::zh_cn())
+            .locale(locale.cpui())
             .appearance(prefs.mode.into())
             .keymap(keymap)
             .themes(
@@ -147,6 +163,8 @@ impl Editor {
             );
         let icon = cpui::Bitmap::from_png(include_bytes!("../../assets/joytext-window.png"))
             .expect("the bundled JoyText window icon must be a valid PNG");
+        #[cfg(target_os = "linux")]
+        let options = options.app_id("io.github.willmove.joytext");
         let options = options.icon(icon);
         let mut app = Self::new(prefs, dir, files, notice);
         app.restore_recovery();
@@ -162,6 +180,7 @@ impl Editor {
             tabs: vec![],
             active: 0,
             next_id: 1,
+            locale: prefs.language.resolve(),
             prefs,
             config,
             recovery: None,
@@ -187,6 +206,8 @@ impl Editor {
             prompt: None,
             discarded: vec![],
             help: None,
+            syntax_query: String::new(),
+            focus_syntax: false,
         };
         app.blank();
         app
@@ -196,7 +217,7 @@ impl Editor {
         self.next_id += 1;
         self.tabs.push(Tab {
             id,
-            name: format!("未命名 {id}"),
+            name: String::new(),
             file: None,
             doc: Document::default(),
             view: View::default(),
@@ -216,7 +237,7 @@ impl Editor {
         let (recovery, drafts, errors) = match Recovery::open(config) {
             Ok(result) => result,
             Err(e) => {
-                self.notice = format!("读取崩溃恢复目录失败：{e}");
+                self.notice = self.locale.format(M::ReadRecovery, &[&e]).to_string();
                 return;
             }
         };
@@ -237,7 +258,8 @@ impl Editor {
                 .is_some_and(|(p, _)| self.by_path(p).is_some())
             {
                 original = None;
-                name.push_str("（恢复副本）");
+                let label = self.locale.format(M::RecoveryCopy, &[&name]).to_string();
+                name = label;
             }
             let id = self.next_id;
             self.next_id += 1;
@@ -254,10 +276,13 @@ impl Editor {
             });
         }
         if count > 0 {
-            self.notice = format!("已恢复 {count} 个未保存的文档");
+            self.notice = self.locale.format(M::Recovered, &[&count]).to_string();
         }
         if errors > 0 {
-            self.notice = format!("恢复了 {count} 个文档，{errors} 个恢复副本无法处理");
+            self.notice = self
+                .locale
+                .format(M::RecoveryErrors, &[&count, &errors])
+                .to_string();
         }
     }
     fn sync_recovery(&mut self, ui: &Ui<'_>) {
@@ -265,7 +290,10 @@ impl Editor {
             return;
         };
         if let Some(error) = recovery.error() {
-            self.notice = error;
+            self.notice = self
+                .locale
+                .format(M::WriteRecovery, &[&self.locale.storage_error(&error)])
+                .to_string();
         }
         let waker = ui.waker();
         for tab in &mut self.tabs {
@@ -301,7 +329,7 @@ impl Editor {
         if let Some(dir) = &self.config
             && let Err(e) = self.prefs.write(dir)
         {
-            self.notice = format!("写入设置失败：{e}");
+            self.notice = self.locale.format(M::WriteSettings, &[&e]).to_string();
         }
     }
     fn remember(&mut self, path: PathBuf) {
@@ -324,7 +352,7 @@ impl Editor {
         };
         let worker = slot.get_or_insert_with(|| Worker::start(ui.waker()));
         if worker.send.send(job).is_err() {
-            self.notice = "后台任务已中断".into();
+            self.notice = self.locale.text(M::BackgroundInterrupted).into();
             *slot = None;
             return false;
         }
@@ -334,7 +362,13 @@ impl Editor {
         let path = match storage::resolve(&path) {
             Ok(path) => path,
             Err(e) => {
-                self.notice = format!("打开 {} 失败：{e}", path.display());
+                self.notice = self
+                    .locale
+                    .format(
+                        M::OpenFailed,
+                        &[&path.display(), &self.locale.storage_error(&e)],
+                    )
+                    .to_string();
                 return;
             }
         };
@@ -353,7 +387,7 @@ impl Editor {
         }
     }
     fn open_dialog(&self, ui: &mut Ui<'_>) {
-        let mut dialog = FileDialog::open_files().title("打开文本文件");
+        let mut dialog = FileDialog::open_files().title(self.locale.text(M::OpenTextFile));
         if let Some((path, _)) = &self.tabs[self.active].file
             && let Some(dir) = path.parent()
         {
@@ -373,10 +407,10 @@ impl Editor {
             let name = if tab.file.is_some() {
                 tab.name.clone()
             } else {
-                format!("{}.txt", tab.name)
+                format!("{}.txt", tab.title(self.locale))
             };
             let mut dialog = FileDialog::save_file()
-                .title("保存文本文件")
+                .title(self.locale.text(M::SaveTextFile))
                 .file_name(name);
             if let Some((path, _)) = &tab.file
                 && let Some(dir) = path.parent()
@@ -393,7 +427,7 @@ impl Editor {
             || self.saving.values().any(|p| p == &path)
             || self.opening.contains(&path)
         {
-            self.notice = "此路径正由另一个标签使用，请选择其他文件名".into();
+            self.notice = self.locale.text(M::PathInUse).into();
             self.cancel_close();
             return;
         }
@@ -421,7 +455,7 @@ impl Editor {
                 }
             }
             Some(FileDialogOutcome::Unavailable) => {
-                self.notice = "系统文件选择器不可用；可拖入文件或通过启动参数打开".into()
+                self.notice = self.locale.text(M::OpenDialogUnavailable).into()
             }
             _ => {}
         }
@@ -449,13 +483,16 @@ impl Editor {
                             self.write(ui, id, path, expected);
                         }
                         Err(e) => {
-                            self.notice = format!("保存路径无效：{e}");
+                            self.notice = self
+                                .locale
+                                .format(M::InvalidSavePath, &[&self.locale.storage_error(&e)])
+                                .to_string();
                             self.cancel_close();
                         }
                     }
                 }
                 FileDialogOutcome::Unavailable => {
-                    self.notice = "系统保存对话框不可用".into();
+                    self.notice = self.locale.text(M::SaveDialogUnavailable).into();
                     self.cancel_close();
                 }
                 _ => self.cancel_close(),
@@ -469,7 +506,13 @@ impl Editor {
                 match result {
                     Err(err) => {
                         self.directory.take_jump(&path);
-                        self.notice = format!("打开 {} 失败：{err}", path.display());
+                        self.notice = self
+                            .locale
+                            .format(
+                                M::OpenFailed,
+                                &[&path.display(), &self.locale.storage_error(&err)],
+                            )
+                            .to_string();
                     }
                     Ok(loaded) => {
                         if let Some(index) = self.by_path(&loaded.path) {
@@ -515,7 +558,10 @@ impl Editor {
                 self.saving.remove(&id);
                 match result {
                     Err(e) => {
-                        self.notice = format!("保存失败：{e}");
+                        self.notice = self
+                            .locale
+                            .format(M::SaveFailed, &[&self.locale.storage_error(&e)])
+                            .to_string();
                         self.cancel_close();
                     }
                     Ok(hash) => {
@@ -527,7 +573,7 @@ impl Editor {
                             if let Some((_, last)) = &mut tab.recovery {
                                 *last = u64::MAX;
                             }
-                            self.notice = format!("已保存 {}", tab.name);
+                            self.notice = self.locale.format(M::Saved, &[&tab.name]).to_string();
                             self.remember(path);
                         }
                     }
@@ -551,17 +597,20 @@ impl Editor {
                     || (task.op == SearchOp::ReplaceOne
                         && task.snapshot.selection != tab.doc.selection())
                 {
-                    self.notice = "文档或查询已改变，请重新查找".into();
+                    self.notice = self.locale.text(M::SearchChanged).into();
                     return;
                 }
                 match result {
-                    Err(e) => self.notice = e,
+                    Err(e) => self.notice = self.locale.search_error(&e),
                     Ok(matches) => {
                         if task.op == SearchOp::ReplaceAll {
                             if let Some(text) = updated {
                                 tab.doc.replace_buffer(text);
                             }
-                            self.notice = format!("已替换 {} 处", matches.len());
+                            self.notice = self
+                                .locale
+                                .format(M::Replaced, &[&matches.len()])
+                                .to_string();
                             tab.view.reveal = true;
                             self.search = None;
                         } else {
@@ -642,15 +691,18 @@ impl Editor {
         }
         let choice = ui
             .dialog("unsaved")
-            .title("保存更改？")
+            .title(self.locale.text(M::ConfirmSave))
             .children(|ui| {
-                ui.text(format_args!("“{}”有未保存的更改。", tab.name));
+                ui.text(
+                    self.locale
+                        .format(M::UnsavedFile, &[&tab.title(self.locale)]),
+                );
                 ui.row().w_fill().justify_end().gap(8).children(|ui| {
-                    if ui.button("取消").clicked() {
+                    if ui.button(self.locale.text(M::Cancel)).clicked() {
                         Some(0)
-                    } else if ui.button("放弃更改").clicked() {
+                    } else if ui.button(self.locale.text(M::Discard)).clicked() {
                         Some(1)
-                    } else if ui.button("保存").primary().clicked() {
+                    } else if ui.button(self.locale.text(M::Save)).primary().clicked() {
                         Some(2)
                     } else {
                         None
@@ -694,7 +746,7 @@ impl Editor {
             if self.panel.is_none() {
                 self.show_panel(Panel::Find);
             }
-            self.notice = "请输入查找内容".into();
+            self.notice = self.locale.text(M::EnterQuery).into();
             return;
         }
         let tab = &self.tabs[self.active];
@@ -730,7 +782,7 @@ impl Editor {
                 }
                 Err(e) => {
                     self.search = None;
-                    self.notice = e;
+                    self.notice = self.locale.search_error(&e);
                     return;
                 }
             }
@@ -748,9 +800,12 @@ impl Editor {
             tab.doc.select(range.start, range.end);
             cache.current = Some(index);
             tab.view.reveal = true;
-            self.notice = format!("第 {} / {} 个匹配", index + 1, cache.matches.len());
+            self.notice = self
+                .locale
+                .format(M::MatchIndex, &[&(index + 1), &cache.matches.len()])
+                .to_string();
         } else {
-            self.notice = "没有找到匹配项".into();
+            self.notice = self.locale.text(M::NoMatches).into();
         }
     }
     fn apply_search(&mut self, ui: &Ui<'_>, op: SearchOp) {
@@ -763,7 +818,7 @@ impl Editor {
         if op == SearchOp::ReplaceAll {
             let n = cache.matches.len();
             cache.matches.replace_all(&mut tab.doc, &self.replacement);
-            self.notice = format!("已替换 {n} 处");
+            self.notice = self.locale.format(M::Replaced, &[&n]).to_string();
         } else if let Some(index) = cache.matches.exact(&tab.doc)
             && (!tab.doc.selection().range().is_empty() || cache.current == Some(index))
         {
@@ -793,7 +848,12 @@ impl Editor {
                 self.focus_editor = true;
                 self.notice.clear();
             }
-            _ => self.notice = format!("请输入 1 至 {} 之间的行号", tab.doc.text().len_lines()),
+            _ => {
+                self.notice = self
+                    .locale
+                    .format(M::InvalidLine, &[&tab.doc.text().len_lines()])
+                    .to_string()
+            }
         }
     }
     fn command(&mut self, cmd: Command, ui: &mut Ui<'_>) {

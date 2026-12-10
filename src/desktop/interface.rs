@@ -1,6 +1,7 @@
 use super::{
     Editor, Panel, SearchOp, Target,
     commands::{self, Command},
+    i18n::{InterfaceLanguage, Message as M},
     settings::Mode,
 };
 use cpui::{Action, App, IconName, Key, Ui, Window};
@@ -8,9 +9,12 @@ use joytext::{
     document::{Encoding, Eol},
     syntax,
 };
+use std::sync::LazyLock;
 
 impl Editor {
     fn menus(&mut self, ui: &mut Ui<'_>) {
+        let locale = self.locale;
+        let t = |key| locale.text(key);
         ui.row()
             .w_fill()
             .h(43)
@@ -20,140 +24,169 @@ impl Editor {
             .children(|ui| {
                 let accent = ui.theme().accent;
                 ui.text("JoyText").font_semibold().text_color(accent);
-                ui.menu_bar().children(|ui| {
-                    ui.menu("文件").children(|ui| {
-                        commands::items(ui, &commands::FILE[..2]);
-                        ui.submenu("最近打开").children(|ui| {
-                            let mut chosen = None;
-                            if self.prefs.recent.is_empty() {
-                                ui.menu_item("暂无最近文件").disabled(true);
-                            }
-                            for path in &self.prefs.recent {
+                ui.key(locale, |ui| {
+                    ui.menu_bar().children(|ui| {
+                        ui.menu(t(M::File)).children(|ui| {
+                            commands::items(ui, &commands::FILE[..2], locale);
+                            ui.submenu(t(M::Recent)).children(|ui| {
+                                let mut chosen = None;
+                                if self.prefs.recent.is_empty() {
+                                    ui.menu_item(t(M::NoRecent)).disabled(true);
+                                }
+                                for path in &self.prefs.recent {
+                                    if ui
+                                        .menu_item(super::file_name(path))
+                                        .tooltip(path.display())
+                                        .clicked()
+                                    {
+                                        chosen = Some(path.clone());
+                                    }
+                                }
+                                if let Some(path) = chosen {
+                                    self.open(ui, path);
+                                }
+                            });
+                            ui.menu_separator();
+                            commands::items(ui, &commands::FILE[2..], locale);
+                        });
+                        ui.menu(t(M::Edit)).children(|ui| {
+                            commands::items(ui, &commands::EDIT[..6], locale);
+                            ui.menu_separator();
+                            commands::items(ui, &commands::EDIT[6..], locale);
+                        });
+                        ui.menu(t(M::Search))
+                            .children(|ui| commands::items(ui, commands::SEARCH, locale));
+                        ui.menu(t(M::Format)).children(|ui| {
+                            let tab = &mut self.tabs[self.active];
+                            ui.submenu(t(M::Syntax)).children(|ui| {
                                 if ui
-                                    .menu_item(super::file_name(path))
-                                    .tooltip(path.display())
+                                    .menu_item(t(M::AutoSyntax))
+                                    .checked(tab.language.is_none())
                                     .clicked()
                                 {
-                                    chosen = Some(path.clone());
+                                    tab.language = None;
                                 }
-                            }
-                            if let Some(path) = chosen {
-                                self.open(ui, path);
-                            }
+                                for language in [&syntax::PLAIN, &syntax::MARKDOWN] {
+                                    if ui
+                                        .menu_item(syntax_name(language, locale))
+                                        .checked(tab.language == Some(language))
+                                        .clicked()
+                                    {
+                                        tab.language = Some(language);
+                                    }
+                                }
+                                if ui.menu_item(t(M::ChooseSyntax)).clicked() {
+                                    self.syntax_query.clear();
+                                    self.focus_syntax = true;
+                                    ui.open_dialog("syntax-picker");
+                                }
+                            });
+                            ui.submenu(t(M::Encoding)).children(|ui| {
+                                for enc in Encoding::ALL {
+                                    if ui
+                                        .menu_item(enc.label())
+                                        .checked(enc == tab.doc.encoding())
+                                        .clicked()
+                                    {
+                                        tab.doc.set_encoding(enc);
+                                    }
+                                }
+                            });
+                            ui.submenu(t(M::Eol)).children(|ui| {
+                                for eol in [Eol::Lf, Eol::CrLf, Eol::Cr] {
+                                    if ui
+                                        .menu_item(eol.label())
+                                        .checked(eol == tab.doc.eol())
+                                        .clicked()
+                                    {
+                                        tab.doc.set_eol(eol);
+                                        tab.view.reveal = true;
+                                    }
+                                }
+                            });
+                            ui.submenu(t(M::TabWidth)).children(|ui| {
+                                for width in [2, 4, 8] {
+                                    if ui
+                                        .menu_item(locale.format(M::WidthColumns, &[&width]))
+                                        .checked(width == self.prefs.tab_width)
+                                        .clicked()
+                                    {
+                                        self.prefs.tab_width = width;
+                                        self.tabs[self.active].view.reveal = true;
+                                        self.persist_prefs();
+                                    }
+                                }
+                            });
                         });
-                        ui.menu_separator();
-                        commands::items(ui, &commands::FILE[2..]);
-                    });
-                    ui.menu("编辑").children(|ui| {
-                        commands::items(ui, &commands::EDIT[..6]);
-                        ui.menu_separator();
-                        commands::items(ui, &commands::EDIT[6..]);
-                    });
-                    ui.menu("搜索")
-                        .children(|ui| commands::items(ui, commands::SEARCH));
-                    ui.menu("格式").children(|ui| {
-                        let tab = &mut self.tabs[self.active];
-                        ui.submenu("语法高亮").children(|ui| {
-                            if ui
-                                .menu_item("按文件类型自动识别")
-                                .checked(tab.language.is_none())
-                                .clicked()
-                            {
-                                tab.language = None;
-                            }
-                            for language in std::iter::once(&syntax::PLAIN).chain(syntax::LANGUAGES)
-                            {
-                                if ui
-                                    .menu_item(language.name)
-                                    .checked(tab.language == Some(language))
-                                    .clicked()
+                        ui.menu(t(M::View)).children(|ui| {
+                            ui.menu_item(t(M::Numbers))
+                                .checked(self.prefs.numbers)
+                                .action(Command::Numbers);
+                            ui.menu_item(t(M::Wrap))
+                                .checked(self.prefs.wrap)
+                                .action(Command::Wrap);
+                            ui.submenu(t(M::Appearance)).children(|ui| {
+                                for (mode, title) in [
+                                    (Mode::System, t(M::FollowSystem)),
+                                    (Mode::Light, t(M::Light)),
+                                    (Mode::Dark, t(M::Dark)),
+                                ] {
+                                    if ui
+                                        .menu_item(title)
+                                        .checked(mode == self.prefs.mode)
+                                        .clicked()
+                                    {
+                                        self.prefs.mode = mode;
+                                        ui.set_appearance(mode.into());
+                                        self.persist_prefs();
+                                    }
+                                }
+                            });
+                            ui.submenu(t(M::InterfaceLanguage)).children(|ui| {
+                                for choice in std::iter::once(InterfaceLanguage::System)
+                                    .chain(InterfaceLanguage::ALL)
                                 {
-                                    tab.language = Some(language);
+                                    if ui
+                                        .menu_item(choice.name(locale))
+                                        .checked(choice == self.prefs.language)
+                                        .clicked()
+                                        && choice != self.prefs.language
+                                    {
+                                        self.prefs.language = choice;
+                                        self.locale = choice.resolve();
+                                        ui.set_locale(self.locale.cpui());
+                                        self.notice.clear();
+                                        self.focus_editor = self.panel.is_none();
+                                        self.persist_prefs();
+                                    }
                                 }
-                            }
-                        });
-                        ui.submenu("文件编码").children(|ui| {
-                            for enc in Encoding::ALL {
-                                if ui
-                                    .menu_item(enc.label())
-                                    .checked(enc == tab.doc.encoding())
-                                    .clicked()
-                                {
-                                    tab.doc.set_encoding(enc);
+                            });
+                            commands::items(ui, &commands::VIEW[2..], locale);
+                            ui.submenu(t(M::OpenTabs)).children(|ui| {
+                                let mut index = self.active;
+                                for (i, tab) in self.tabs.iter().enumerate() {
+                                    if ui
+                                        .menu_item(tab.title(locale))
+                                        .checked(i == self.active)
+                                        .clicked()
+                                    {
+                                        index = i;
+                                    }
                                 }
-                            }
-                        });
-                        ui.submenu("行尾格式").children(|ui| {
-                            for eol in [Eol::Lf, Eol::CrLf, Eol::Cr] {
-                                if ui
-                                    .menu_item(eol.label())
-                                    .checked(eol == tab.doc.eol())
-                                    .clicked()
-                                {
-                                    tab.doc.set_eol(eol);
-                                    tab.view.reveal = true;
+                                if index != self.active {
+                                    self.activate(index);
                                 }
-                            }
+                            });
                         });
-                        ui.submenu("制表宽度").children(|ui| {
-                            for width in [2, 4, 8] {
-                                if ui
-                                    .menu_item(format_args!("{width} 列"))
-                                    .checked(width == self.prefs.tab_width)
-                                    .clicked()
-                                {
-                                    self.prefs.tab_width = width;
-                                    self.tabs[self.active].view.reveal = true;
-                                    self.persist_prefs();
-                                }
-                            }
-                        });
-                    });
-                    ui.menu("视图").children(|ui| {
-                        ui.menu_item("显示行号")
-                            .checked(self.prefs.numbers)
-                            .action(Command::Numbers);
-                        ui.menu_item("自动折行")
-                            .checked(self.prefs.wrap)
-                            .action(Command::Wrap);
-                        ui.submenu("外观").children(|ui| {
-                            for (mode, title) in [
-                                (Mode::System, "跟随系统"),
-                                (Mode::Light, "浅色"),
-                                (Mode::Dark, "深色"),
-                            ] {
-                                if ui
-                                    .menu_item(title)
-                                    .checked(mode == self.prefs.mode)
-                                    .clicked()
-                                {
-                                    self.prefs.mode = mode;
-                                    ui.set_appearance(mode.into());
-                                    self.persist_prefs();
-                                }
-                            }
-                        });
-                        commands::items(ui, &commands::VIEW[2..]);
-                        ui.submenu("打开的标签").children(|ui| {
-                            let mut index = self.active;
-                            for (i, tab) in self.tabs.iter().enumerate() {
-                                if ui.menu_item(&tab.name).checked(i == self.active).clicked() {
-                                    index = i;
-                                }
-                            }
-                            if index != self.active {
-                                self.activate(index);
-                            }
-                        });
-                    });
-                    ui.menu("帮助")
-                        .children(|ui| commands::items(ui, commands::HELP));
+                        ui.menu(t(M::Help))
+                            .children(|ui| commands::items(ui, commands::HELP, locale));
+                    })
                 });
                 if ui.window_size().0 >= 720.0 {
                     for (label, icon, cmd) in [
-                        ("打开文件", IconName::FolderOpen, Command::Open),
-                        ("保存文件", IconName::Save, Command::Save),
-                        ("查找", IconName::Search, Command::Find),
+                        (t(M::OpenFile), IconName::FolderOpen, Command::Open),
+                        (t(M::SaveFile), IconName::Save, Command::Save),
+                        (t(M::SearchLabel), IconName::Search, Command::Find),
                     ] {
                         if ui
                             .button(label)
@@ -170,7 +203,71 @@ impl Editor {
                 }
             });
     }
+    fn syntax_picker(&mut self, ui: &mut Ui<'_>) {
+        if !ui.is_dialog_open("syntax-picker") {
+            return;
+        }
+        static SORTED: LazyLock<Vec<&syntax::Language>> = LazyLock::new(|| {
+            let mut languages: Vec<_> = syntax::LANGUAGES.iter().collect();
+            languages.sort_unstable_by_key(|language| language.name.to_ascii_lowercase());
+            languages
+        });
+        let locale = self.locale;
+        let t = |key| locale.text(key);
+        let focus = std::mem::take(&mut self.focus_syntax);
+        let Some((choice, cancel)) =
+            ui.dialog("syntax-picker")
+                .title(t(M::Syntax))
+                .children(|ui| {
+                    let input = ui
+                        .text_input(&mut self.syntax_query)
+                        .placeholder(t(M::SearchSyntax))
+                        .aria_label(t(M::SearchSyntax))
+                        .response();
+                    if focus {
+                        ui.focus(&input);
+                    }
+                    let query = self.syntax_query.trim().to_ascii_lowercase();
+                    let mut results = SORTED
+                        .iter()
+                        .copied()
+                        .filter(|language| language.matches_query(&query))
+                        .peekable();
+                    let mut choice = input.submitted().then(|| results.peek().copied()).flatten();
+                    ui.scroll().w_fill().h(200).children(|ui| {
+                        if results.peek().is_none() {
+                            ui.text(t(M::NoMatches)).muted();
+                        }
+                        for language in results {
+                            ui.key(language.name, |ui| {
+                                if ui.button(language.name).small().ghost().w_fill().clicked() {
+                                    choice = Some(language);
+                                }
+                            });
+                        }
+                    });
+                    let cancel = ui
+                        .row()
+                        .w_fill()
+                        .justify_end()
+                        .children(|ui| ui.button(t(M::Cancel)).clicked());
+                    (choice, cancel)
+                })
+        else {
+            return;
+        };
+        if let Some(language) = choice {
+            self.tabs[self.active].language = Some(language);
+        }
+        if choice.is_some() || cancel {
+            ui.close_dialog("syntax-picker");
+            self.focus_editor = self.panel.is_none();
+        }
+    }
+
     fn tab_bar(&mut self, ui: &mut Ui<'_>) {
+        let locale = self.locale;
+        let t = |key| locale.text(key);
         ui.row()
             .w_fill()
             .h(39)
@@ -180,12 +277,12 @@ impl Editor {
             .bg_muted()
             .children(|ui| {
                 if ui
-                    .button("新建标签")
+                    .button(t(M::NewTab))
                     .icon(IconName::Plus)
                     .icon_only()
                     .ghost()
                     .small()
-                    .tooltip("新建标签")
+                    .tooltip(t(M::NewTab))
                     .clicked()
                 {
                     self.blank();
@@ -197,7 +294,7 @@ impl Editor {
                     .iter()
                     .enumerate()
                     .map(|(i, t)| {
-                        let title: String = t.name.chars().take(32).collect();
+                        let title: String = t.title(locale).chars().take(32).collect();
                         (
                             i,
                             if t.doc.dirty() {
@@ -220,23 +317,25 @@ impl Editor {
             });
     }
     fn panel(&mut self, ui: &mut Ui<'_>, panel: Panel) {
+        let locale = self.locale;
+        let t = |key| locale.text(key);
         let mut close = false;
         let focus = std::mem::take(&mut self.focus_field);
         ui.column().w_fill().px(12).py(6).gap(5).children(|ui| {
             ui.row().w_fill().gap(6).items_center().children(|ui| {
                 if panel == Panel::Line {
-                    ui.text("转到行").text_sm();
+                    ui.text(t(M::GoToLine)).text_sm();
                     let input = ui
                         .text_input(&mut self.goto)
                         .small()
                         .w(126)
-                        .aria_label("行号")
+                        .aria_label(t(M::LineNumber))
                         .response();
                     if focus {
                         ui.focus(&input);
                         ui.select_text(&input, 0..self.goto.len());
                     }
-                    let clicked = ui.button("跳转").primary().small().clicked();
+                    let clicked = ui.button(t(M::Jump)).primary().small().clicked();
                     if input.submitted() || clicked {
                         self.jump();
                     }
@@ -246,15 +345,15 @@ impl Editor {
                         .text_input(&mut self.query.pattern)
                         .small()
                         .icon(IconName::Search)
-                        .placeholder("查找内容")
-                        .aria_label("查找内容")
+                        .placeholder(t(M::Query))
+                        .aria_label(t(M::Query))
                         .response();
                     if focus {
                         ui.focus(&input);
                         ui.select_text(&input, 0..self.query.pattern.len());
                     }
-                    let prev = ui.button("上一个").small().clicked();
-                    let next = ui.button("下一个").small().clicked();
+                    let prev = ui.button(t(M::Previous)).small().clicked();
+                    let next = ui.button(t(M::Next)).small().clicked();
                     if input.submitted() || prev || next {
                         self.search_action(
                             ui,
@@ -263,9 +362,9 @@ impl Editor {
                     }
                     if ui
                         .button(if panel == Panel::Find {
-                            "展开替换"
+                            t(M::ShowReplace)
                         } else {
-                            "收起替换"
+                            t(M::HideReplace)
                         })
                         .small()
                         .ghost()
@@ -279,12 +378,12 @@ impl Editor {
                     }
                 }
                 close = ui
-                    .button("关闭")
+                    .button(t(M::Close))
                     .icon(IconName::Close)
                     .icon_only()
                     .small()
                     .ghost()
-                    .tooltip("关闭栏 (Esc)")
+                    .tooltip(t(M::ClosePanel))
                     .clicked();
             });
             if panel == Panel::Replace {
@@ -292,11 +391,11 @@ impl Editor {
                     let input = ui
                         .text_input(&mut self.replacement)
                         .small()
-                        .placeholder("替换为")
-                        .aria_label("替换为")
+                        .placeholder(t(M::Replacement))
+                        .aria_label(t(M::Replacement))
                         .response();
-                    let one = ui.button("替换当前").small().clicked();
-                    let all = ui.button("全部替换").small().clicked();
+                    let one = ui.button(t(M::ReplaceOne)).small().clicked();
+                    let all = ui.button(t(M::ReplaceAll)).small().clicked();
                     if input.submitted() || one || all {
                         self.search_action(
                             ui,
@@ -311,9 +410,9 @@ impl Editor {
             }
             if panel != Panel::Line {
                 ui.row().gap(14).items_center().children(|ui| {
-                    ui.checkbox(&mut self.query.case_sensitive, "区分大小写");
-                    ui.checkbox(&mut self.query.whole_word, "全词");
-                    ui.checkbox(&mut self.query.regex, "正则");
+                    ui.checkbox(&mut self.query.case_sensitive, t(M::MatchCase));
+                    ui.checkbox(&mut self.query.whole_word, t(M::WholeWord));
+                    ui.checkbox(&mut self.query.regex, t(M::Regex));
                 });
             }
         });
@@ -324,6 +423,8 @@ impl Editor {
         }
     }
     fn status(&self, ui: &mut Ui<'_>) {
+        let locale = self.locale;
+        let t = |key| locale.text(key);
         let tab = &self.tabs[self.active];
         let line = tab.doc.line_column(tab.doc.selection().caret).0 + 1;
         let lang = tab.language();
@@ -345,17 +446,17 @@ impl Editor {
             .bg_muted()
             .children(|ui| {
                 let message = if self.saving.contains_key(&tab.id) {
-                    "正在保存…"
+                    t(M::Saving)
                 } else if !self.opening.is_empty() {
-                    "正在打开…"
+                    t(M::Opening)
                 } else if self.searching {
-                    "正在检索…"
+                    t(M::Searching)
                 } else if !self.notice.is_empty() {
                     &self.notice
                 } else if tab.doc.dirty() {
-                    "有未保存的更改"
+                    t(M::Unsaved)
                 } else {
-                    "就绪"
+                    t(M::Ready)
                 };
                 ui.text(message)
                     .text_sm()
@@ -363,19 +464,27 @@ impl Editor {
                     .truncate()
                     .tooltip(message);
                 if count > 1 {
-                    ui.text(format_args!("{count} 个光标")).text_sm();
+                    ui.text(locale.format(M::CursorCount, &[&count])).text_sm();
                 }
                 if selected > 0 {
-                    ui.text(format_args!("选中 {selected}")).text_sm();
+                    ui.text(locale.format(M::Selected, &[&selected])).text_sm();
                 }
-                ui.text(format_args!("行 {line}，列 {}", tab.view.visual_col + 1))
+                ui.text(locale.format(M::Position, &[&line, &(tab.view.visual_col + 1)]))
                     .text_sm();
                 if ui.window_size().0 >= 700.0 {
-                    ui.text(lang.name).text_sm().muted();
+                    ui.text(syntax_name(lang, locale)).text_sm().muted();
                 }
                 ui.text(tab.doc.encoding().label()).text_sm().muted();
                 ui.text(tab.doc.eol().label()).text_sm().muted();
             });
+    }
+}
+
+fn syntax_name(language: &syntax::Language, locale: InterfaceLanguage) -> &'static str {
+    if language == &syntax::PLAIN {
+        locale.text(M::Plain)
+    } else {
+        language.name
     }
 }
 
@@ -405,17 +514,24 @@ impl App for Editor {
                 None => {}
             }
             ui.separator();
+            let locale = self.locale;
             let tab = &mut self.tabs[self.active];
             let language = tab.language();
             let focus = std::mem::take(&mut self.focus_editor);
             let editor = ui.key(("document", tab.id), |ui| {
-                tab.view
-                    .show(ui, &mut tab.doc, &self.prefs, language, focus)
+                tab.view.show(
+                    ui,
+                    &mut tab.doc,
+                    &self.prefs,
+                    language,
+                    focus,
+                    locale.text(M::Editor),
+                )
             });
             ui.context_menu(&editor).children(|ui| {
-                commands::items(ui, &commands::EDIT[..6]);
+                commands::items(ui, &commands::EDIT[..6], locale);
                 ui.menu_separator();
-                commands::items(ui, &commands::SEARCH[..2]);
+                commands::items(ui, &commands::SEARCH[..2], locale);
             });
             self.status(ui);
         });
@@ -426,6 +542,7 @@ impl App for Editor {
                 }
             }
         }
+        self.syntax_picker(ui);
         self.help_dialog(ui);
         self.close_flow(ui);
         self.sync_recovery(ui);
@@ -438,7 +555,7 @@ impl App for Editor {
         ui.set_title(format_args!(
             "{}{} — JoyText",
             if t.doc.dirty() { "● " } else { "" },
-            t.name
+            t.title(self.locale)
         ));
     }
     fn close_requested(&mut self, _: Window) -> bool {
