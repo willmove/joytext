@@ -53,6 +53,25 @@ impl Editor {
                         .children(|ui| commands::items(ui, commands::SEARCH));
                     ui.menu("格式").children(|ui| {
                         let tab = &mut self.tabs[self.active];
+                        ui.submenu("语法高亮").children(|ui| {
+                            if ui
+                                .menu_item("按文件类型自动识别")
+                                .checked(tab.language.is_none())
+                                .clicked()
+                            {
+                                tab.language = None;
+                            }
+                            for language in std::iter::once(&syntax::PLAIN).chain(syntax::LANGUAGES)
+                            {
+                                if ui
+                                    .menu_item(language.name)
+                                    .checked(tab.language == Some(language))
+                                    .clicked()
+                                {
+                                    tab.language = Some(language);
+                                }
+                            }
+                        });
                         ui.submenu("文件编码").children(|ui| {
                             for enc in Encoding::ALL {
                                 if ui
@@ -127,6 +146,8 @@ impl Editor {
                             }
                         });
                     });
+                    ui.menu("帮助")
+                        .children(|ui| commands::items(ui, commands::HELP));
                 });
                 if ui.window_size().0 >= 720.0 {
                     for (label, icon, cmd) in [
@@ -305,8 +326,16 @@ impl Editor {
     fn status(&self, ui: &mut Ui<'_>) {
         let tab = &self.tabs[self.active];
         let line = tab.doc.line_column(tab.doc.selection().caret).0 + 1;
-        let lang = syntax::detect(tab.file.as_ref().map(|(p, _)| p.as_path()));
-        let selected = tab.doc.selection().range().len();
+        let lang = tab.language();
+        let mut count = 0;
+        let selected: usize = tab
+            .doc
+            .selections()
+            .map(|s| {
+                count += 1;
+                s.range().len()
+            })
+            .sum();
         ui.row()
             .w_fill()
             .h(30)
@@ -333,6 +362,9 @@ impl Editor {
                     .w_fill()
                     .truncate()
                     .tooltip(message);
+                if count > 1 {
+                    ui.text(format_args!("{count} 个光标")).text_sm();
+                }
                 if selected > 0 {
                     ui.text(format_args!("选中 {selected}")).text_sm();
                 }
@@ -374,7 +406,7 @@ impl App for Editor {
             }
             ui.separator();
             let tab = &mut self.tabs[self.active];
-            let language = syntax::detect(tab.file.as_ref().map(|(p, _)| p.as_path()));
+            let language = tab.language();
             let focus = std::mem::take(&mut self.focus_editor);
             let editor = ui.key(("document", tab.id), |ui| {
                 tab.view
@@ -394,6 +426,7 @@ impl App for Editor {
                 }
             }
         }
+        self.help_dialog(ui);
         self.close_flow(ui);
         self.sync_recovery(ui);
         let t = &self.tabs[self.active];

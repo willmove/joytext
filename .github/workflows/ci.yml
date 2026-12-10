@@ -29,3 +29,22 @@ jobs:
       - name: Build and verify the macOS app bundle
         if: runner.os == 'macOS'
         run: ./scripts/bundle-macos.sh
+      - name: Package Windows x64
+        if: runner.os == 'Windows' && github.ref == 'refs/heads/main'
+        run: |
+          Compress-Archive -Path target/release/joytext.exe -DestinationPath JoyText-windows-x64.zip
+      - name: Package Linux x86_64
+        if: runner.os == 'Linux' && github.ref == 'refs/heads/main'
+        run: tar -czf JoyText-linux-x86_64.tar.gz -C target/release joytext
+      - name: Package macOS ARM64
+        if: runner.os == 'macOS' && github.ref == 'refs/heads/main'
+        run: |
+          lipo -verify_arch arm64 target/macos/JoyText.app/Contents/MacOS/joytext
+          ditto -c -k --keepParent target/macos/JoyText.app JoyText-macos-arm64.zip
+      - uses: actions/upload-artifact@v7
+        if: github.ref == 'refs/heads/main'
+        with:
+          name: JoyText-${{ runner.os }}
+          path: JoyText-*
+          if-no-files-found: error
+          retention-days: 7

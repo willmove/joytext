@@ -1,6 +1,11 @@
 use ropey::{Rope, RopeSlice};
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, collections::VecDeque, ops::Range};
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, VecDeque},
+    ops::Range,
+    sync::Arc,
+};
 use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -111,6 +116,7 @@ impl Selection {
 pub struct Snapshot {
     pub text: Rope,
     pub selection: Selection,
+    pub extra_selections: Arc<[Selection]>,
     pub encoding: Encoding,
     pub eol: Eol,
     pub revision: u64,
@@ -136,6 +142,7 @@ impl Document {
             state: Snapshot {
                 text: Rope::from_str(text),
                 selection: Selection::default(),
+                extra_selections: Arc::default(),
                 encoding,
                 eol: Eol::detect(text),
                 revision: 0,
@@ -165,6 +172,88 @@ impl Document {
     }
     pub fn selection(&self) -> Selection {
         self.state.selection
+    }
+    pub fn selections(&self) -> impl Iterator<Item = Selection> + '_ {
+        std::slice::from_ref(&self.state.selection)
+            .iter()
+            .chain(self.state.extra_selections.iter())
+            .copied()
+    }
+    pub fn clear_extra_selections(&mut self) {
+        self.state.extra_selections = Arc::default();
+    }
+    pub fn add_selection(&mut self, selection: Selection) {
+        self.set_selections(self.selections().chain([selection]).collect());
+    }
+    pub fn toggle_caret(&mut self, at: usize) {
+        let mut selections: Vec<_> = self.selections().collect();
+        match selections
+            .iter()
+            .position(|s| s.range().contains(&at) || s.range().end == at)
+        {
+            Some(i) if selections.len() > 1 => {
+                selections.remove(i);
+            }
+            Some(_) => return,
+            None => selections.insert(0, Selection::point(at)),
+        }
+        self.set_selections(selections);
+    }
+    pub fn set_selections(&mut self, mut selections: Vec<Selection>) {
+        if selections.is_empty() {
+            return;
+        }
+        let limit = self.text().len_chars();
+        for s in &mut selections {
+            s.anchor = s.anchor.min(limit);
+            s.caret = s.caret.min(limit);
+        }
+        if selections.len() == 1 {
+            let s = selections[0];
+            self.select(s.anchor, s.caret);
+            return;
+        }
+
+        // Merge overlaps and coincident carets while retaining the primary selection's direction.
+        let mut ordered: Vec<_> = selections.into_iter().enumerate().collect();
+        ordered.sort_unstable_by_key(|(_, s)| (s.range().start, s.range().end));
+        let mut merged: Vec<(usize, Selection)> = Vec::new();
+        for (index, s) in ordered {
+            let range = s.range();
+            if let Some((previous, last)) = merged.last_mut()
+                && (range.start < last.range().end
+                    || range.start == last.range().end
+                        && (range.is_empty() || last.range().is_empty()))
+            {
+                let reversed = if index < *previous {
+                    s.anchor > s.caret
+                } else {
+                    last.anchor > last.caret
+                };
+                let joined = last.range().start..last.range().end.max(range.end);
+                *previous = (*previous).min(index);
+                *last = if reversed {
+                    Selection {
+                        anchor: joined.end,
+                        caret: joined.start,
+                    }
+                } else {
+                    Selection {
+                        anchor: joined.start,
+                        caret: joined.end,
+                    }
+                };
+            } else {
+                merged.push((index, s));
+            }
+        }
+        let primary = merged.iter().position(|(i, _)| *i == 0).unwrap();
+        self.state.selection = merged.remove(primary).1;
+        self.state.extra_selections = merged.into_iter().map(|(_, s)| s).collect();
+    }
+    pub fn map_selections(&mut self, mut map: impl FnMut(&Self, Selection) -> Selection) {
+        let selections = self.selections().map(|s| map(self, s)).collect();
+        self.set_selections(selections);
     }
     pub fn encoding(&self) -> Encoding {
         self.state.encoding
@@ -200,6 +289,7 @@ impl Document {
     }
     pub fn select(&mut self, anchor: usize, caret: usize) {
         let len = self.text().len_chars();
+        self.clear_extra_selections();
         self.state.selection = Selection {
             anchor: anchor.min(len),
             caret: caret.min(len),
@@ -210,6 +300,24 @@ impl Document {
     }
     pub fn selected_text(&self) -> String {
         self.text().slice(self.selection().range()).to_string()
+    }
+    pub fn clipboard_selection(&self) -> String {
+        let mut ranges: Vec<_> = self
+            .selections()
+            .map(Selection::range)
+            .filter(|r| !r.is_empty())
+            .collect();
+        ranges.sort_unstable_by_key(|r| r.start);
+        let mut text = String::new();
+        for (i, range) in ranges.into_iter().enumerate() {
+            if i > 0 {
+                text.push_str(self.eol().text());
+            }
+            for chunk in self.text().slice(range).chunks() {
+                text.push_str(chunk);
+            }
+        }
+        text
     }
 
     pub fn replace(&mut self, range: Range<usize>, value: &str) {
@@ -222,8 +330,83 @@ impl Document {
         self.move_to(caret, false);
     }
     pub fn insert(&mut self, value: &str) {
-        self.replace(self.selection().range(), &self.eol().normalize(value));
+        let value = self.eol().normalize(value);
+        if self.state.extra_selections.is_empty() {
+            self.replace(self.selection().range(), &value);
+        } else {
+            self.edit_selections(|_, s| (s.range(), Cow::Borrowed(value.as_ref())), false);
+        }
     }
+    pub fn indent_carets(&mut self, mut width_at: impl FnMut(&Self, usize) -> usize) {
+        self.edit_selections(
+            |doc, s| (s.range(), Cow::Owned(" ".repeat(width_at(doc, s.caret)))),
+            false,
+        );
+    }
+
+    fn edit_selections<'a>(
+        &mut self,
+        mut edit: impl FnMut(&Self, Selection) -> (Range<usize>, Cow<'a, str>),
+        select_inserted: bool,
+    ) {
+        let mut edits: Vec<_> = self
+            .selections()
+            .enumerate()
+            .map(|(i, s)| {
+                let (range, text) = edit(self, s);
+                (range, text, vec![i])
+            })
+            .collect();
+        edits.sort_unstable_by_key(|(range, _, _)| (range.start, range.end));
+        let mut merged: Vec<(Range<usize>, Cow<'_, str>, Vec<usize>)> = Vec::new();
+        for (range, text, indices) in edits {
+            // Grapheme deletion can expand two distinct carets into the same range.
+            if let Some((last, previous, positions)) = merged.last_mut()
+                && range.start < last.end
+                && text.is_empty()
+                && previous.is_empty()
+            {
+                last.end = last.end.max(range.end);
+                positions.extend(indices);
+            } else {
+                merged.push((range, text, indices));
+            }
+        }
+        let mut result = vec![Selection::default(); 1 + self.state.extra_selections.len()];
+        let mut offset = 0;
+        for (range, text, positions) in &merged {
+            let start = range.start.saturating_add_signed(offset);
+            let end = start + text.chars().count();
+            let selection = Selection {
+                anchor: if select_inserted { start } else { end },
+                caret: end,
+            };
+            for &i in positions {
+                result[i] = selection;
+            }
+            offset += text.chars().count() as isize - range.len() as isize;
+        }
+        self.apply_edits(merged.into_iter().map(|(range, text, _)| (range, text)));
+        self.set_selections(result);
+    }
+
+    fn apply_edits<'a>(
+        &mut self,
+        edits: impl DoubleEndedIterator<Item = (Range<usize>, Cow<'a, str>)>,
+    ) {
+        let mut changed = false;
+        for (range, value) in edits.rev() {
+            if self.text().slice(range.clone()) != value.as_ref() {
+                if !changed {
+                    self.checkpoint();
+                    changed = true;
+                }
+                self.state.text.remove(range.clone());
+                self.state.text.insert(range.start, &value);
+            }
+        }
+    }
+
     pub fn replace_buffer(&mut self, text: Rope) {
         let caret = self.selection().caret.min(text.len_chars());
         self.checkpoint();
@@ -231,15 +414,22 @@ impl Document {
         self.move_to(caret, false);
     }
     pub fn delete(&mut self, backward: bool) {
-        let mut range = self.selection().range();
-        if range.is_empty() {
-            if backward {
-                range.start = self.boundary(range.start, false);
-            } else {
-                range.end = self.boundary(range.end, true);
+        let deletion = |doc: &Self, s: Selection| {
+            let mut range = s.range();
+            if range.is_empty() {
+                if backward {
+                    range.start = doc.boundary(range.start, false);
+                } else {
+                    range.end = doc.boundary(range.end, true);
+                }
             }
+            range
+        };
+        if self.state.extra_selections.is_empty() {
+            self.replace(deletion(self, self.selection()), "");
+        } else {
+            self.edit_selections(|doc, s| (deletion(doc, s), Cow::Borrowed("")), false);
         }
-        self.replace(range, "");
     }
     pub fn set_encoding(&mut self, encoding: Encoding) {
         if encoding != self.encoding() {
@@ -253,12 +443,22 @@ impl Document {
         if eol == self.eol() && converted == raw {
             return;
         }
-        let a = self.line_column(self.selection().anchor);
-        let b = self.line_column(self.selection().caret);
+        let positions: Vec<_> = self
+            .selections()
+            .map(|s| (self.line_column(s.anchor), self.line_column(s.caret)))
+            .collect();
         self.checkpoint();
         self.state.text = Rope::from_str(&converted);
         self.state.eol = eol;
-        self.select(self.at_line_column(a.0, a.1), self.at_line_column(b.0, b.1));
+        self.set_selections(
+            positions
+                .into_iter()
+                .map(|(a, b)| Selection {
+                    anchor: self.at_line_column(a.0, a.1),
+                    caret: self.at_line_column(b.0, b.1),
+                })
+                .collect(),
+        );
     }
     pub fn line_column(&self, at: usize) -> (usize, usize) {
         let at = at.min(self.text().len_chars());
@@ -329,102 +529,171 @@ impl Document {
         at
     }
     pub fn duplicate_line(&mut self) {
-        let (line, col) = self.line_column(self.selection().caret);
-        let body = self.line_body(line).to_string();
-        let at = self.at_line_column(line, usize::MAX);
-        let ending = self
-            .text()
-            .line(line)
-            .slice(body.chars().count()..)
-            .to_string();
-        let eol = if ending.is_empty() {
-            self.eol().text()
-        } else {
-            &ending
-        };
-        self.replace(at..at, &format!("{eol}{body}"));
-        self.move_to(self.at_line_column(line + 1, col), false);
+        let positions: Vec<_> = self
+            .selections()
+            .map(|s| self.line_column(s.caret))
+            .collect();
+        let lines: BTreeSet<_> = positions.iter().map(|&(line, _)| line).collect();
+        let edits: Vec<_> = lines
+            .iter()
+            .map(|&line| {
+                let body = self.line_body(line);
+                let base = self.text().line_to_char(line);
+                let at = base + body.len_chars();
+                let ending = self.text().line(line).slice(body.len_chars()..);
+                let eol = if ending.len_chars() == 0 {
+                    Cow::Borrowed(self.eol().text())
+                } else {
+                    Cow::from(ending)
+                };
+                (at..at, Cow::Owned(format!("{eol}{body}")))
+            })
+            .collect();
+        let lines: Vec<_> = lines.into_iter().collect();
+        self.apply_edits(edits.into_iter());
+        self.set_selections(
+            positions
+                .into_iter()
+                .map(|(line, col)| {
+                    let shift = lines.partition_point(|&other| other <= line);
+                    Selection::point(self.at_line_column(line + shift, col))
+                })
+                .collect(),
+        );
     }
     pub fn newline(&mut self) {
-        let (line, column) = self.line_column(self.selection().range().start);
-        let leading: String = self
-            .line_body(line)
-            .chars()
-            .take(column)
-            .take_while(|&c| c == ' ' || c == '\t')
-            .collect();
-        self.insert(&format!("{}{leading}", self.eol().text()));
+        let newline_at = |doc: &Self, range: Range<usize>| {
+            let (line, column) = doc.line_column(range.start);
+            let leading: String = doc
+                .line_body(line)
+                .chars()
+                .take(column)
+                .take_while(|&c| c == ' ' || c == '\t')
+                .collect();
+            format!("{}{leading}", doc.eol().text())
+        };
+        if self.state.extra_selections.is_empty() {
+            self.insert(&newline_at(self, self.selection().range()));
+        } else {
+            self.edit_selections(
+                |doc, s| (s.range(), Cow::Owned(newline_at(doc, s.range()))),
+                false,
+            );
+        }
     }
     pub fn indent_lines(&mut self, width: usize, remove: bool) {
-        let selected = self.selection();
-        let range = selected.range();
-        let first = self.line_column(range.start).0;
-        let last = self
-            .line_column(if range.is_empty() {
-                range.end
+        let leading = |raw: RopeSlice<'_>| {
+            if raw.chars().next() == Some('\t') {
+                1
             } else {
-                range.end - 1
+                raw.chars().take(width).take_while(|&c| c == ' ').count()
+            }
+        };
+        let mut ranges = Vec::new();
+        let positions: Vec<_> = self
+            .selections()
+            .map(|s| {
+                let range = s.range();
+                let first = self.line_column(range.start).0;
+                let last = self
+                    .line_column(range.end - usize::from(!range.is_empty()))
+                    .0;
+                ranges.push(first..last + 1);
+                let adjust = |at| {
+                    let (line, col) = self.line_column(at);
+                    let col = if line > last || col == 0 && !range.is_empty() {
+                        col
+                    } else if remove {
+                        col.saturating_sub(leading(self.line_body(line)))
+                    } else {
+                        col + width
+                    };
+                    (line, col)
+                };
+                (adjust(s.anchor), adjust(s.caret))
             })
-            .0;
-        let start = self.text().line_to_char(first);
-        let end = self.text().line_to_char(last + 1);
-        let a = self.line_column(selected.anchor);
-        let b = self.line_column(selected.caret);
-        let mut output = String::new();
-        let mut removed = Vec::new();
-        for line in first..=last {
-            let raw = self.text().line(line);
-            let skip = if remove {
-                if raw.chars().next() == Some('\t') {
-                    1
-                } else {
-                    raw.chars().take(width).take_while(|&c| c == ' ').count()
-                }
+            .collect();
+
+        ranges.sort_unstable_by_key(|range| range.start);
+        let mut groups: Vec<Range<usize>> = Vec::new();
+        for range in ranges {
+            if let Some(previous) = groups.last_mut()
+                && range.start <= previous.end
+            {
+                previous.end = previous.end.max(range.end);
             } else {
-                output.extend(std::iter::repeat_n(' ', width));
-                0
-            };
-            removed.push(skip);
-            for chunk in raw.slice(skip..).chunks() {
-                output.push_str(chunk);
+                groups.push(range);
             }
         }
-        self.replace(start..end, &output);
-        let adjust = |(line, col): (usize, usize)| {
-            let col = if line < first || line > last || col == 0 && !range.is_empty() {
-                col
-            } else if remove {
-                col.saturating_sub(removed[line - first])
-            } else {
-                col + width
-            };
-            self.at_line_column(line, col)
-        };
-        self.select(adjust(a), adjust(b));
+        let padding = " ".repeat(width);
+        let edits: Vec<_> = groups
+            .into_iter()
+            .map(|range| {
+                let chars =
+                    self.text().line_to_char(range.start)..self.text().line_to_char(range.end);
+                let mut output = String::new();
+                for raw in self.text().lines_at(range.start).take(range.len()) {
+                    let skip = if remove {
+                        leading(raw)
+                    } else {
+                        output.push_str(&padding);
+                        0
+                    };
+                    for chunk in raw.slice(skip..).chunks() {
+                        output.push_str(chunk);
+                    }
+                }
+                (chars, Cow::Owned(output))
+            })
+            .collect();
+        self.apply_edits(edits.into_iter());
+        self.set_selections(
+            positions
+                .into_iter()
+                .map(|(a, b)| Selection {
+                    anchor: self.at_line_column(a.0, a.1),
+                    caret: self.at_line_column(b.0, b.1),
+                })
+                .collect(),
+        );
     }
     pub fn change_case(&mut self, upper: bool) {
-        let range = self.selection().range();
-        let input = self.selected_text();
-        let output = if upper {
-            input.to_uppercase()
-        } else {
-            input.to_lowercase()
-        };
-        self.replace(range.clone(), &output);
-        self.select(range.start, self.selection().caret);
+        self.edit_selections(
+            |doc, s| {
+                let range = s.range();
+                let input = Cow::from(doc.text().slice(range.clone()));
+                let output = if upper {
+                    input.to_uppercase()
+                } else {
+                    input.to_lowercase()
+                };
+                (range, Cow::Owned(output))
+            },
+            true,
+        );
     }
     pub fn trim_line_ends(&mut self) {
         let mut output = String::with_capacity(self.text().len_bytes());
         for line in self.text().lines() {
-            let raw = line.to_string();
+            let raw = Cow::from(line);
             let body = raw.trim_end_matches(['\n', '\r']);
             output.push_str(body.trim_end_matches([' ', '\t']));
             output.push_str(&raw[body.len()..]);
         }
-        let a = self.line_column(self.selection().anchor);
-        let b = self.line_column(self.selection().caret);
+        let positions: Vec<_> = self
+            .selections()
+            .map(|s| (self.line_column(s.anchor), self.line_column(s.caret)))
+            .collect();
         self.replace(0..self.text().len_chars(), &output);
-        self.select(self.at_line_column(a.0, a.1), self.at_line_column(b.0, b.1));
+        self.set_selections(
+            positions
+                .into_iter()
+                .map(|(a, b)| Selection {
+                    anchor: self.at_line_column(a.0, a.1),
+                    caret: self.at_line_column(b.0, b.1),
+                })
+                .collect(),
+        );
     }
 }
 

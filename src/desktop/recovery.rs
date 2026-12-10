@@ -23,6 +23,8 @@ struct Record {
     encoding: Encoding,
     eol: Eol,
     selection: Selection,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra_selections: Vec<Selection>,
     text: String,
 }
 
@@ -41,8 +43,15 @@ impl Record {
             .map(|(name, hash)| Fingerprint::from_hex(hash).map(|hash| (PathBuf::from(name), hash)))
             .transpose()
             .map_err(io::Error::other)?;
-        let document =
+        let mut document =
             Document::recovered(&record.text, record.encoding, record.eol, record.selection);
+        if !record.extra_selections.is_empty() {
+            document.set_selections(
+                std::iter::once(record.selection)
+                    .chain(record.extra_selections)
+                    .collect(),
+            );
+        }
         if let Some((original, _)) = &original
             && original.is_file()
             && let Ok(mut file) = File::open(original)
@@ -81,6 +90,7 @@ impl Draft {
             encoding: self.snapshot.encoding,
             eol: self.snapshot.eol,
             selection: self.snapshot.selection,
+            extra_selections: self.snapshot.extra_selections.to_vec(),
             text: self.snapshot.text.to_string(),
         };
         let mut temp = tempfile::Builder::new()

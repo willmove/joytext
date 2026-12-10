@@ -1,5 +1,6 @@
 mod commands;
 mod directory;
+mod help;
 mod interface;
 mod line;
 mod recovery;
@@ -15,6 +16,7 @@ use joytext::{
     document::Document,
     search::{Matches, Query},
     storage::{self, Expected, Fingerprint},
+    syntax::{self, Language},
 };
 use recovery::{Draft, Recovery, Restored};
 use settings::Settings;
@@ -36,7 +38,15 @@ struct Tab {
     file: Option<(PathBuf, Fingerprint)>,
     doc: Document,
     view: View,
+    language: Option<&'static Language>,
     recovery: Option<(PathBuf, u64)>,
+}
+
+impl Tab {
+    fn language(&self) -> &'static Language {
+        self.language
+            .unwrap_or_else(|| syntax::detect(self.file.as_ref().map(|(path, _)| path.as_path())))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,6 +100,7 @@ pub struct Editor {
     closing: Option<Target>,
     prompt: Option<u64>,
     discarded: Vec<(u64, u64)>,
+    help: Option<Command>,
 }
 
 impl Editor {
@@ -175,6 +186,7 @@ impl Editor {
             closing: None,
             prompt: None,
             discarded: vec![],
+            help: None,
         };
         app.blank();
         app
@@ -188,6 +200,7 @@ impl Editor {
             file: None,
             doc: Document::default(),
             view: View::default(),
+            language: None,
             recovery: None,
         });
         self.activate(self.tabs.len() - 1);
@@ -237,6 +250,7 @@ impl Editor {
                 recovery: Some((path, document.revision())),
                 doc: document,
                 view,
+                language: None,
             });
         }
         if count > 0 {
@@ -476,6 +490,7 @@ impl Editor {
                             name: file_name(&loaded.path),
                             doc: loaded.document,
                             view: View::default(),
+                            language: None,
                             file: Some((loaded.path.clone(), loaded.fingerprint)),
                             recovery: None,
                         };
@@ -755,7 +770,8 @@ impl Editor {
             let text = cache.matches.replacement(index, &self.replacement);
             let empty = tab.doc.selection().range().is_empty();
             let at_end = tab.doc.selection().caret == tab.doc.text().len_chars();
-            tab.doc.insert(&text);
+            let value = tab.doc.eol().normalize(&text);
+            tab.doc.replace(tab.doc.selection().range(), &value);
             if empty && !at_end {
                 tab.doc
                     .move_to(tab.doc.boundary(tab.doc.selection().caret, true), false);
@@ -799,6 +815,19 @@ impl Editor {
             FindInDirectory => self.show_directory(),
             Next | Previous => self.search_action(ui, SearchOp::Find(cmd == Next)),
             GoTo => self.show_panel(Panel::Line),
+            Help | MarkdownHelp | About => {
+                self.help = Some(cmd);
+                ui.open_dialog("help");
+            }
+            CaretAbove | CaretBelow => {
+                let language = tab.language();
+                tab.view.add_caret(
+                    &mut tab.doc,
+                    language,
+                    if cmd == CaretAbove { -1 } else { 1 },
+                );
+                self.focus_editor = true;
+            }
             Numbers | Wrap | ZoomIn | ZoomOut | ZoomReset => {
                 match cmd {
                     Numbers => self.prefs.numbers = !self.prefs.numbers,
@@ -815,8 +844,9 @@ impl Editor {
                     Undo => tab.doc.undo(),
                     Redo => tab.doc.redo(),
                     Copy | Cut => {
-                        if !tab.doc.selection().range().is_empty() {
-                            ui.copy_text(tab.doc.selected_text());
+                        let text = tab.doc.clipboard_selection();
+                        if !text.is_empty() {
+                            ui.copy_text(text);
                             if cmd == Cut {
                                 tab.doc.insert("");
                             }

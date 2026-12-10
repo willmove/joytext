@@ -141,6 +141,8 @@ fn recovery_keeps_dirty_tabs_protects_disk_and_cleans_up_after_save_or_discard()
         let tab = &mut d.app.tabs[d.app.active];
         tab.doc.set_encoding(Encoding::Utf16Le);
         tab.doc.replace(0..0, "local\r\n");
+        tab.doc
+            .add_selection(joytext::document::Selection::point(0));
         d.frame();
 
         let mut other = Desktop::new();
@@ -159,6 +161,7 @@ fn recovery_keeps_dirty_tabs_protects_disk_and_cleans_up_after_save_or_discard()
         assert!(d.app.tabs.iter().all(|t| t.doc.dirty()));
         assert_eq!(d.app.tabs[1].doc.text(), "local\r\nold\r\nsecond\n");
         assert_eq!(d.app.tabs[1].doc.encoding(), Encoding::Utf16Le);
+        assert_eq!(d.app.tabs[1].doc.selections().count(), 2);
         d.app.activate(1);
         d.frame();
         d.shortcut("mod-s");
@@ -297,7 +300,7 @@ fn dialog_io_uses_document_id_and_written_revision() {
 
 #[test]
 fn wrapping_and_cell_positions_share_grapheme_boundaries() {
-    let line = line::Line::new("汉\te\u{301}👩‍🚀x".into(), &joytext::syntax::PLAIN, 4, 5);
+    let line = line::Line::new("汉\te\u{301}👩‍🚀x".into(), vec![], 4, 5);
     assert_eq!(line.parts(), 2);
     assert_eq!(line.stop(line.segment(1).start).cell, 5);
     assert_eq!(line.stop(line.at_scalar(3)).cell, 4);
@@ -506,5 +509,142 @@ fn viewport_latency() {
         raw.len(),
         times[120],
         times[228]
+    );
+}
+
+#[test]
+fn help_menu_and_markdown_mode_work_in_the_editor() {
+    let mut d = Desktop::new();
+    d.shortcut("f1");
+    d.frame();
+    assert_eq!(d.app.help, Some(Command::Help));
+    d.click("确定");
+    assert!(d.app.help.is_none());
+    d.click("帮助");
+    d.click("Markdown 语法速查");
+    assert_eq!(d.app.help, Some(Command::MarkdownHelp));
+    d.click("确定");
+    d.click("帮助");
+    d.click("关于 JoyText");
+    assert_eq!(d.app.help, Some(Command::About));
+    d.click("确定");
+    d.click("格式");
+    d.click("语法高亮");
+    d.click("Markdown");
+    assert_eq!(d.app.tabs[0].language(), &syntax::MARKDOWN);
+    d.type_text("# 标题\n```rust\nlet n = 42;\n```");
+    assert_eq!(
+        d.app.tabs[0].doc.text(),
+        "# 标题\n```rust\nlet n = 42;\n```"
+    );
+}
+
+#[test]
+fn keyboard_multicaret_applies_text_and_restores_all_carets_on_undo() {
+    let mut d = Desktop::new();
+    d.type_text("中a\n中b\n中c");
+    d.app.tabs[0].doc.select(1, 1);
+    d.frame();
+    for _ in 0..2 {
+        d.ctx.input.push_key(Key::Down);
+        d.shortcut("mod-alt-down");
+    }
+    assert_eq!(d.app.tabs[0].doc.selections().count(), 3);
+    d.type_text("👩‍🚀");
+    assert_eq!(d.app.tabs[0].doc.text(), "中👩‍🚀a\n中👩‍🚀b\n中👩‍🚀c");
+    d.key(Key::Backspace);
+    assert_eq!(d.app.tabs[0].doc.text(), "中a\n中b\n中c");
+    d.ctx.input.push_key(Key::Undo);
+    d.shortcut("mod-z");
+    assert_eq!(d.app.tabs[0].doc.text(), "中👩‍🚀a\n中👩‍🚀b\n中👩‍🚀c");
+    assert_eq!(d.app.tabs[0].doc.selections().count(), 3);
+    d.key(Key::Escape);
+    assert_eq!(d.app.tabs[0].doc.selections().count(), 1);
+}
+
+#[test]
+#[ignore = "release-mode viewport timing for a single logical line"]
+fn long_line_latency() {
+    let mut d = Desktop::new();
+    for (label, record, repeats) in [
+        ("ASCII", "2026-12-10 INFO editor.log status=ready ", 27_000),
+        ("mixed LTR", "2026-12-10 INFO 编辑器\tΔοκιμή 🧭 ", 24_000),
+        (
+            "mixed RTL",
+            "2026-12-10 English العربية עברית 123 中文 🔎 ",
+            280,
+        ),
+    ] {
+        let text = record.repeat(repeats);
+        for wrap in [false, true] {
+            d.app.prefs.wrap = wrap;
+            d.app.tabs[0].doc = Document::new(&text, joytext::document::Encoding::Utf8);
+            d.app.tabs[0].view = View::default();
+            let start = Instant::now();
+            d.frame();
+            let first = start.elapsed();
+            let count = d.app.tabs[0].doc.text().len_chars();
+            let mut times = Vec::new();
+            for n in 0..40 {
+                let tab = &mut d.app.tabs[0];
+                tab.doc
+                    .move_to(tab.doc.boundary((n * 104729) % count, true), false);
+                tab.view.reveal = true;
+                d.ctx.input.text.push('x');
+                let start = Instant::now();
+                d.frame();
+                d.frame();
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{label}, {} bytes, wrap={wrap}: first {:.2} ms, edit + present median {:.2} ms, p95 {:.2} ms",
+                text.len(),
+                first.as_secs_f64() * 1000.0,
+                times[20],
+                times[37]
+            );
+        }
+    }
+}
+
+#[test]
+fn pointer_adds_a_caret_at_the_visual_position_in_bidi_text() {
+    let mut d = Desktop::new();
+    let raw = "Latin שלום العربية 中文 e\u{301} 👩‍🚀";
+    d.type_text(raw);
+    d.app.tabs[0].doc.select(0, 0);
+
+    let fonts = cpui::FontSystem::new(&cpui::FontSet::default()).unwrap();
+    let font = cpui::Font::mono(f32::from(d.app.prefs.font_size));
+    let byte = "Latin של".len();
+    let x = fonts.caret_x(font, raw, cpui::TextDirection::Ltr, byte);
+    let gutter = 22.0 + 2.0 * fonts.measure(font, "0");
+    let tree = d.ctx.accessibility();
+    let bounds = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("文本编辑区"))
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    d.ctx.input.pointer = Some((bounds.x0 as f32 + gutter + x, bounds.y0 as f32 + 12.0));
+    d.ctx.input.command = true;
+    d.ctx.input.pressed = true;
+    d.ctx.input.down = true;
+    d.frame();
+    d.ctx.input.command = false;
+    d.ctx.input.down = false;
+    d.ctx.input.released = true;
+    d.frame();
+
+    let doc = &d.app.tabs[0].doc;
+    assert_eq!(doc.selection().caret, raw[..byte].chars().count());
+    assert_eq!(doc.selections().count(), 2);
+    d.type_text("字");
+    assert_eq!(
+        d.app.tabs[0].doc.text(),
+        "字Latin של字ום العربية 中文 e\u{301} 👩‍🚀"
     );
 }

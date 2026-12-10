@@ -11,6 +11,8 @@ cpui::actions! {
         Previous = "search.previous", FindInDirectory = "search.directory", GoTo = "navigate.line",
         Numbers = "view.numbers", Wrap = "view.wrap", ZoomIn = "view.zoom-in",
         ZoomOut = "view.zoom-out", ZoomReset = "view.zoom-reset",
+        CaretAbove = "edit.caret-above", CaretBelow = "edit.caret-below",
+        Help = "help.guide", MarkdownHelp = "help.markdown", About = "help.about",
     }
 }
 
@@ -35,6 +37,8 @@ pub const EDIT: &[Item] = &[
     (Trim, "清除行尾空白", ""),
     (Upper, "选区转为大写", ""),
     (Lower, "选区转为小写", ""),
+    (CaretAbove, "向上添加光标", "mod-alt-up"),
+    (CaretBelow, "向下添加光标", "mod-alt-down"),
 ];
 pub const SEARCH: &[Item] = &[
     (Find, "查找…", "mod-f"),
@@ -53,9 +57,14 @@ pub const VIEW: &[Item] = &[
     (NextTab, "下一个标签", "mod-]"),
     (PreviousTab, "上一个标签", "mod-["),
 ];
+pub const HELP: &[Item] = &[
+    (Help, "使用帮助", "f1"),
+    (MarkdownHelp, "Markdown 语法速查", ""),
+    (About, "关于 JoyText", ""),
+];
 pub fn keymap() -> Keymap {
     let mut keys = Keymap::new();
-    for &(cmd, _, key) in [FILE, EDIT, SEARCH, VIEW].into_iter().flatten() {
+    for &(cmd, _, key) in [FILE, EDIT, SEARCH, VIEW, HELP].into_iter().flatten() {
         if !key.is_empty() {
             keys = keys.bind(key, cmd);
         }

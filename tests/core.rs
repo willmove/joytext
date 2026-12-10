@@ -287,3 +287,143 @@ fn directory_search_can_cancel_during_read_and_caps_results() {
     assert_eq!(found.hits.len(), directory::HIT_LIMIT);
     assert!(found.truncated);
 }
+
+#[test]
+fn multiple_selections_edit_and_undo_as_one_transaction() {
+    use joytext::document::Selection;
+
+    let mut doc = Document::new("  a👩‍🚀\r\n  b👩‍🚀\r\n", Encoding::Utf8);
+    doc.select(doc.at_line_column(1, 6), doc.at_line_column(1, 6));
+    doc.add_selection(Selection::point(doc.at_line_column(0, 6)));
+    let before: Vec<_> = doc.selections().collect();
+    doc.delete(true);
+    assert_eq!(doc.text(), "  a\r\n  b\r\n");
+    doc.undo();
+    assert_eq!(doc.text(), "  a👩‍🚀\r\n  b👩‍🚀\r\n");
+    assert_eq!(doc.selections().collect::<Vec<_>>(), before);
+    doc.redo();
+    assert_eq!(doc.text(), "  a\r\n  b\r\n");
+    doc.newline();
+    assert_eq!(doc.text(), "  a\r\n  \r\n  b\r\n  \r\n");
+    doc.undo();
+    doc.insert("中\n字");
+    assert_eq!(doc.text(), "  a中\r\n字\r\n  b中\r\n字\r\n");
+    doc.undo();
+    doc.set_selections(vec![
+        Selection {
+            anchor: 3,
+            caret: 2,
+        },
+        Selection::point(2),
+        Selection {
+            anchor: 7,
+            caret: 8,
+        },
+    ]);
+    assert_eq!(doc.selections().count(), 2);
+    assert_eq!(doc.clipboard_selection(), "a\r\nb");
+    doc.change_case(true);
+    assert_eq!(doc.text(), "  A\r\n  B\r\n");
+    doc.indent_lines(2, false);
+    assert_eq!(doc.text(), "    A\r\n    B\r\n");
+    doc.duplicate_line();
+    assert_eq!(doc.text(), "    A\r\n    A\r\n    B\r\n    B\r\n");
+}
+
+#[test]
+fn markdown_fences_keep_language_state_and_relex_after_edits() {
+    use joytext::syntax::{self, MARKDOWN, SyntaxCache, Token};
+    use std::path::Path;
+
+    let mut doc = Document::new(
+        "# 标题 **重点** [项目](https://example.com) `let`\r\n````rust\r\n/* 示例\n```\n内部 */ let n = 42;\n````\n- [x] 完成",
+        Encoding::Utf8,
+    );
+    assert_eq!(syntax::detect(Some(Path::new("notes.MARKDOWN"))), &MARKDOWN);
+    let mut cache = SyntaxCache::default();
+    cache.update(&doc, &MARKDOWN);
+    let kinds = |cache: &mut SyntaxCache, doc: &Document, line| {
+        let source = doc.line_body(line).to_string();
+        cache
+            .tokens(line, &source, &MARKDOWN)
+            .into_iter()
+            .map(|(range, token)| (source[range].to_string(), token))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        kinds(&mut cache, &doc, 4),
+        [
+            ("内部 */".into(), Token::Comment),
+            ("let".into(), Token::Keyword),
+            ("42".into(), Token::Number)
+        ]
+    );
+    assert_eq!(kinds(&mut cache, &doc, 3), [("```".into(), Token::Comment)]);
+    assert_eq!(kinds(&mut cache, &doc, 5), [("````".into(), Token::Marker)]);
+    assert!(kinds(&mut cache, &doc, 6).contains(&("[x]".into(), Token::Marker)));
+    let heading = kinds(&mut cache, &doc, 0);
+    assert!(heading.contains(&("# 标题 ".into(), Token::Heading)));
+    assert!(heading.contains(&("**重点**".into(), Token::Emphasis)));
+    assert!(heading.contains(&("[项目](https://example.com)".into(), Token::Link)));
+    assert!(heading.contains(&("`let`".into(), Token::Code)));
+
+    let at = doc.at_line_column(2, 0);
+    doc.replace(at..at + 2, "//");
+    cache.update(&doc, &MARKDOWN);
+    assert!(
+        !kinds(&mut cache, &doc, 4)
+            .iter()
+            .any(|(_, token)| *token == Token::Comment)
+    );
+    doc.undo();
+    cache.update(&doc, &MARKDOWN);
+    assert_eq!(kinds(&mut cache, &doc, 4)[0].1, Token::Comment);
+}
+
+#[test]
+fn code_highlighting_tracks_multiline_comments_and_strings() {
+    use joytext::syntax::{self, SyntaxCache, Token};
+    use std::path::Path;
+
+    for (extension, input, boundary) in [
+        (
+            "rs",
+            "/* open\n/* nested */ comment\n*/ let",
+            Token::Comment,
+        ),
+        (
+            "rs",
+            "let x = r##\"start\n\"# still a string\n\"##; let",
+            Token::String,
+        ),
+        ("rs", "let s = \"open\nline\n\"; let", Token::String),
+        (
+            "cpp",
+            "auto s = R\"tag(open\nraw string\n)tag\"; auto",
+            Token::String,
+        ),
+        (
+            "py",
+            "x = \"\"\"start\ninside\n\"\"\"; return",
+            Token::String,
+        ),
+        ("ts", "const x = `start\ninside\n`; const", Token::String),
+    ] {
+        let path = format!("source.{extension}");
+        let lang = syntax::detect(Some(Path::new(&path)));
+        let doc = Document::new(input, Encoding::Utf8);
+        let mut cache = SyntaxCache::default();
+        cache.update(&doc, lang);
+        let tail = cache.tokens(2, &doc.line_body(2).to_string(), lang);
+        assert_eq!(
+            tail.iter().map(|(_, token)| *token).collect::<Vec<_>>(),
+            [boundary, Token::Keyword],
+            "{path}"
+        );
+        assert_eq!(
+            cache.tokens(1, &doc.line_body(1).to_string(), lang)[0].1,
+            boundary,
+            "{path}"
+        );
+    }
+}

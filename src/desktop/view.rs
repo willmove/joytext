@@ -1,10 +1,15 @@
-use super::{commands::Command, line::Line, settings::Settings};
+use super::{
+    commands::Command,
+    line::{BidiRow, Line},
+    settings::Settings,
+};
 use cpui::{
-    Color, CursorIcon, Font, Key, Painter, Rect, Response, Shortcut, Sizing, Ui, accesskit::Role,
+    Color, CursorIcon, Font, FontSystem, Key, Painter, Rect, Response, Shortcut, Sizing, Theme, Ui,
+    accesskit::Role,
 };
 use joytext::{
-    document::Document,
-    syntax::{Language, Token},
+    document::{Document, Selection},
+    syntax::{Language, SyntaxCache, Token},
 };
 use std::{collections::BTreeMap, ops::Range};
 
@@ -37,12 +42,14 @@ enum Drag {
 pub struct View {
     top: Row,
     left: usize,
-    goal_cell: Option<usize>,
+    goal_cells: Vec<f32>,
     pub reveal: bool,
     pub visual_col: usize,
     geometry: Geometry,
     cache_key: Option<(u64, usize, usize, &'static str)>,
     lines: BTreeMap<usize, Line>,
+    syntax: SyntaxCache,
+    font: Option<(FontSystem, Font)>,
     visible: Vec<Row>,
     drag: Option<Drag>,
     wheel: f32,
@@ -54,7 +61,7 @@ pub struct View {
 
 const MARGIN: f32 = 6.0;
 const BAR: f32 = 10.0;
-const EXTRA_KEYS: &[Key] = &[Key::PageUp, Key::PageDown, Key::Tab];
+const EXTRA_KEYS: &[Key] = &[Key::PageUp, Key::PageDown, Key::Tab, Key::Escape];
 
 impl View {
     fn prepare(
@@ -86,12 +93,7 @@ impl View {
             rows,
         };
         let wrap = if prefs.wrap { cols } else { 0 };
-        let key = (doc.revision(), prefs.tab_width, wrap, language.name);
-        if Some(key) != self.cache_key {
-            self.cache_key = Some(key);
-            self.lines.clear();
-            self.max_cells = 0;
-        }
+        self.refresh_layout(doc, language, prefs.tab_width, wrap);
         if self.lines.len() > (rows * 4).max(160) {
             self.lines.clear();
         }
@@ -101,11 +103,28 @@ impl View {
             .part
             .min(self.line(doc, self.top.line, language).parts() - 1);
     }
+    fn refresh_layout(
+        &mut self,
+        doc: &Document,
+        language: &'static Language,
+        tab: usize,
+        wrap: usize,
+    ) {
+        let key = (doc.revision(), tab, wrap, language.name);
+        if Some(key) != self.cache_key {
+            self.cache_key = Some(key);
+            self.syntax.update(doc, language);
+            self.lines.clear();
+            self.max_cells = 0;
+        }
+    }
     fn line(&mut self, doc: &Document, index: usize, language: &Language) -> &Line {
         let (_, tab, wrap, _) = self.cache_key.unwrap();
-        self.lines
-            .entry(index)
-            .or_insert_with(|| Line::new(doc.line_body(index).to_string(), language, tab, wrap))
+        self.lines.entry(index).or_insert_with(|| {
+            let text = doc.line_body(index).to_string();
+            let colors = self.syntax.tokens(index, &text, language);
+            Line::new(text, colors, tab, wrap)
+        })
     }
     fn step(&mut self, doc: &Document, pos: Row, delta: isize, language: &Language) -> Row {
         let last = doc.text().len_lines() - 1;
@@ -142,18 +161,40 @@ impl View {
         }
         pos
     }
-    fn caret_pos(&mut self, doc: &Document, language: &Language) -> (Row, usize) {
-        let (line, scalar) = doc.line_column(doc.selection().caret);
+    fn caret_pos(&mut self, doc: &Document, language: &Language, at: usize) -> (Row, f32) {
+        let (line, scalar) = doc.line_column(at);
+        let (fonts, font) = self.font.as_ref().unwrap().clone();
+        let cell = self.geometry.cell;
         let layout = self.line(doc, line, language);
         let i = layout.at_scalar(scalar);
         let part = layout.part_at(i);
-        let x = layout.stop(i).cell - layout.stop(layout.segment(part).start).cell;
-        self.visual_col = self.lines[&line].stop(i).cell;
+        let x = if let Some(bidi) = BidiRow::new(layout, part) {
+            fonts.caret_x(font, &bidi.text, bidi.direction(), bidi.byte_at(i)) / cell
+        } else {
+            (layout.stop(i).cell - layout.stop(layout.segment(part).start).cell) as f32
+        };
         (Row { line, part }, x)
+    }
+    fn hit_test(&mut self, doc: &Document, language: &Language, row: Row, cell: f32) -> usize {
+        let (fonts, font) = self.font.as_ref().unwrap().clone();
+        let pixels = cell * self.geometry.cell;
+        let layout = self.line(doc, row.line, language);
+        let index = if let Some(bidi) = BidiRow::new(layout, row.part) {
+            let byte = fonts.index_at(font, &bidi.text, bidi.direction(), pixels);
+            bidi.index_at(byte)
+        } else {
+            layout.nearest(row.part, cell)
+        };
+        doc.at_line_column(row.line, layout.stop(index).scalar)
     }
     fn build_rows(&mut self, doc: &Document, language: &Language) {
         let g = self.geometry;
-        let (caret, x) = self.caret_pos(doc, language);
+        let (line, scalar) = doc.line_column(doc.selection().caret);
+        let layout = self.line(doc, line, language);
+        self.visual_col = layout.stop(layout.at_scalar(scalar)).cell;
+        let caret = doc.selection().caret;
+        let (caret, x) = self.caret_pos(doc, language, caret);
+        let x = x.floor().max(0.0) as usize;
         if self.reveal {
             if caret < self.top {
                 self.top = caret;
@@ -175,7 +216,12 @@ impl View {
         for _ in 0..=g.rows {
             self.visible.push(row);
             let layout = self.line(doc, row.line, language);
-            let width = layout.stop(layout.count()).cell;
+            let mut width = layout.stop(layout.count()).cell;
+            if layout.bidi && self.cache_key.unwrap().2 == 0 {
+                let (fonts, font) = self.font.as_ref().unwrap();
+                let bidi = BidiRow::new(&self.lines[&row.line], 0).unwrap();
+                width = (fonts.measure(*font, &bidi.text) / g.cell).ceil() as usize;
+            }
             self.max_cells = self.max_cells.max(width);
             let next = self.step(doc, row, 1, language);
             if next == row {
@@ -201,8 +247,23 @@ impl View {
         let font = Font::mono(f32::from(prefs.font_size));
         p.opaque();
         p.rect(Rect::new(0.0, 0.0, g.width, g.height), theme.background);
-        let (caret_row, caret_cell) = self.caret_pos(doc, language);
-        let selected = doc.selection().range();
+        let (caret_row, _) = self.caret_pos(doc, language, doc.selection().caret);
+        let (fonts, _) = self.font.as_ref().unwrap().clone();
+        let mut by_row = BTreeMap::<Row, Vec<(f32, bool)>>::new();
+        for (i, selection) in doc.selections().enumerate() {
+            let line = doc.line_column(selection.caret).0;
+            if line < self.top.line || line > self.visible.last().unwrap().line {
+                continue;
+            }
+            let (row, cell) = self.caret_pos(doc, language, selection.caret);
+            by_row.entry(row).or_default().push((cell, i == 0));
+        }
+        let mut selections: Vec<_> = doc
+            .selections()
+            .map(Selection::range)
+            .filter(|range| !range.is_empty())
+            .collect();
+        selections.sort_unstable_by_key(|range| range.start);
         let area_h = g.height - BAR;
         for (n, &row) in self.visible.iter().enumerate() {
             let y = MARGIN + n as f32 * g.line_h;
@@ -215,6 +276,80 @@ impl View {
             let x = |cell: usize| g.gutter + (cell as f32 - origin as f32) * g.cell;
             if row == caret_row {
                 p.rect(Rect::new(0.0, y, g.width - BAR, g.line_h), theme.muted);
+            }
+            let base = doc.text().line_to_char(row.line);
+            let first = base + layout.stop(segment.start).scalar;
+            let last = base + layout.stop(segment.end).scalar;
+            let bidi = BidiRow::new(layout, row.part);
+            let bidi_x = g.gutter - self.left as f32 * g.cell;
+            let mut highlight = |left: f32, right: f32| {
+                let left = left.max(g.gutter);
+                let right = right.min(g.width - BAR);
+                if right > left {
+                    p.rect(
+                        Rect::new(left, y, right - left, g.line_h),
+                        theme.accent.alpha(0.27),
+                    );
+                }
+            };
+            let first_selection = selections.partition_point(|r| r.end <= first);
+            for selected in selections[first_selection..]
+                .iter()
+                .take_while(|r| r.start <= last)
+            {
+                let a = layout
+                    .at_scalar(selected.start.saturating_sub(base))
+                    .clamp(segment.start, segment.end);
+                let b = layout
+                    .at_scalar(selected.end.saturating_sub(base))
+                    .clamp(segment.start, segment.end);
+                let includes_eol = selected.end > last && segment.end == layout.count();
+                if let Some(bidi) = &bidi {
+                    fonts.selection_spans(
+                        font,
+                        &bidi.text,
+                        bidi.direction(),
+                        bidi.byte_at(a)..bidi.byte_at(b),
+                        |left, right| highlight(bidi_x + left, bidi_x + right),
+                    );
+                    if includes_eol {
+                        let end = bidi_x
+                            + fonts.caret_x(font, &bidi.text, bidi.direction(), bidi.text.len());
+                        if bidi.direction().is_rtl() {
+                            highlight(end - g.cell, end);
+                        } else {
+                            highlight(end, end + g.cell);
+                        }
+                    }
+                } else {
+                    let right = x(layout.stop(b).cell) + if includes_eol { g.cell } else { 0.0 };
+                    highlight(x(layout.stop(a).cell), right);
+                }
+            }
+            if let Some(bidi) = &bidi {
+                let bytes = layout.stop(segment.start).byte..layout.stop(segment.end).byte;
+                let token = layout
+                    .colors
+                    .iter()
+                    .find(|(range, _)| range.start <= bytes.start && range.end >= bytes.end)
+                    .map(|(_, token)| *token);
+                p.text(
+                    font,
+                    (bidi_x, y + 2.0),
+                    &bidi.text,
+                    token_color(&theme, token),
+                );
+                if self.left > 0 {
+                    // The painter clips to the canvas, so keep scrolled text out of the gutter.
+                    let fill = if row == caret_row {
+                        theme.muted
+                    } else {
+                        theme.background
+                    };
+                    p.rect(Rect::new(0.0, y, g.gutter, g.line_h), fill);
+                }
+            } else {
+                paint_text(p, layout, segment, origin, g, font, y);
             }
             if prefs.numbers && row.part == 0 {
                 let digits = (row.line + 1).to_string();
@@ -230,35 +365,14 @@ impl View {
                     color,
                 );
             }
-            let base = doc.text().line_to_char(row.line);
-            let first = base + layout.stop(segment.start).scalar;
-            let last = base + layout.stop(segment.end).scalar;
-            if !selected.is_empty() && selected.start <= last && selected.end > first {
-                let a = layout
-                    .at_scalar(selected.start.saturating_sub(base))
-                    .clamp(segment.start, segment.end);
-                let b = layout
-                    .at_scalar(selected.end.saturating_sub(base))
-                    .clamp(segment.start, segment.end);
-                let left = x(layout.stop(a).cell).max(g.gutter);
-                let mut right = x(layout.stop(b).cell);
-                if selected.end > last && segment.end == layout.count() {
-                    right += g.cell;
-                }
-                let right = right.min(g.width - BAR);
-                if right > left {
-                    p.rect(
-                        Rect::new(left, y, right - left, g.line_h),
-                        theme.accent.alpha(0.27),
-                    );
-                }
-            }
-            paint_text(p, layout, segment, origin, g, font, y);
-            if row == caret_row && p.response().focused() && caret_cell >= self.left {
-                let cx = g.gutter + (caret_cell - self.left) as f32 * g.cell;
-                if cx <= g.width - BAR {
+            if let Some(carets) = by_row.get(&row).filter(|_| p.response().focused()) {
+                for &(caret_cell, primary) in carets {
+                    let cx = g.gutter + (caret_cell - self.left as f32) * g.cell;
+                    if cx < g.gutter || cx > g.width - BAR {
+                        continue;
+                    }
                     p.rect(Rect::new(cx, y + 2.0, 1.6, g.line_h - 4.0), theme.accent);
-                    if let Some(ime) = p.ime() {
+                    if primary && let Some(ime) = p.ime() {
                         let composed = ime.preedit().to_owned();
                         let offset = ime
                             .preedit_cursor()
@@ -329,13 +443,59 @@ impl View {
             / doc.text().len_lines() as f32
     }
     fn vertical(&mut self, doc: &mut Document, language: &Language, delta: isize, extend: bool) {
-        let (row, cell) = self.caret_pos(doc, language);
-        let goal = *self.goal_cell.get_or_insert(cell);
-        let next = self.step(doc, row, delta, language);
-        let layout = self.line(doc, next.line, language);
-        let index = layout.nearest(next.part, goal as f32);
-        let col = layout.stop(index).scalar;
-        doc.move_to(doc.at_line_column(next.line, col), extend);
+        let mut goals = std::mem::take(&mut self.goal_cells);
+        let mut i = 0;
+        doc.map_selections(|doc, s| {
+            let (row, cell) = self.caret_pos(doc, language, s.caret);
+            if i == goals.len() {
+                goals.push(cell);
+            }
+            let next = self.step(doc, row, delta, language);
+            let at = self.hit_test(doc, language, next, goals[i]);
+            i += 1;
+            Selection {
+                anchor: if extend { s.anchor } else { at },
+                caret: at,
+            }
+        });
+        if doc.selections().count() == i {
+            self.goal_cells = goals;
+        }
+    }
+
+    pub fn add_caret(&mut self, doc: &mut Document, language: &'static Language, delta: isize) {
+        if self.cache_key.is_none() {
+            return;
+        }
+        let (_, tab, wrap, _) = self.cache_key.unwrap();
+        self.refresh_layout(doc, language, tab, wrap);
+        let edge = doc.selections().map(|s| {
+            let range = s.range();
+            if delta < 0 { range.start } else { range.end }
+        });
+        let edge = if delta < 0 {
+            edge.min().unwrap()
+        } else {
+            edge.max().unwrap()
+        };
+        let (mut row, cell) = self.caret_pos(doc, language, edge);
+        loop {
+            let next = self.step(doc, row, delta, language);
+            if next == row {
+                break;
+            }
+            row = next;
+            let at = self.hit_test(doc, language, row, cell);
+            if doc.selections().all(|s| {
+                let range = s.range();
+                at < range.start || at > range.end
+            }) {
+                doc.toggle_caret(at);
+                self.goal_cells.clear();
+                self.reveal = true;
+                break;
+            }
+        }
     }
     fn pointer(
         &mut self,
@@ -373,6 +533,15 @@ impl View {
             } else {
                 Drag::Text
             });
+            if self.drag == Some(Drag::Text) && input.command {
+                let n = ((y - MARGIN) / g.line_h).floor() as isize;
+                let row = self.step(doc, self.top, n.clamp(0, g.rows as isize), lang);
+                let at = self.hit_test(doc, lang, row, (x - g.gutter) / g.cell + self.left as f32);
+                doc.toggle_caret(at);
+                self.drag = None;
+                self.goal_cells.clear();
+                return true;
+            }
         }
         if let Some(drag) = self.drag
             && (input.down || input.pressed)
@@ -400,10 +569,8 @@ impl View {
                 Drag::Text | Drag::Gutter => {
                     let n = ((y - MARGIN) / g.line_h).floor() as isize;
                     let row = self.step(doc, self.top, n.clamp(-1, g.rows as isize), lang);
-                    let left = self.left;
-                    let layout = self.line(doc, row.line, lang);
-                    let index = layout.nearest(row.part, (x - g.gutter) / g.cell + left as f32);
-                    let at = doc.at_line_column(row.line, layout.stop(index).scalar);
+                    let at =
+                        self.hit_test(doc, lang, row, (x - g.gutter) / g.cell + self.left as f32);
                     if drag == Drag::Gutter {
                         let a = doc.text().line_to_char(row.line);
                         let b = a + doc.text().line(row.line).len_chars();
@@ -415,7 +582,7 @@ impl View {
                     } else {
                         doc.move_to(at, input.shift || !input.pressed);
                     }
-                    self.goal_cell = None;
+                    self.goal_cells.clear();
                     self.reveal = true;
                 }
             }
@@ -457,6 +624,10 @@ impl View {
         language: &'static Language,
         focus: bool,
     ) -> Response {
+        self.font = Some((
+            ui.font_system().clone(),
+            Font::mono(f32::from(prefs.font_size)),
+        ));
         let editor = ui
             .canvas(Sizing::FILL, Sizing::FILL)
             .ime()
@@ -478,7 +649,7 @@ impl View {
             && !ime.text().is_empty()
         {
             doc.insert(ime.text());
-            self.goal_cell = None;
+            self.goal_cells.clear();
             self.reveal = true;
             changed = true;
         }
@@ -487,12 +658,21 @@ impl View {
             if !ui.key_pressed_on(&editor, key) {
                 continue;
             }
-            if let Some((revision, tab, wrap, name)) = self.cache_key
-                && revision != doc.revision()
+            let (_, tab, wrap, _) = self.cache_key.unwrap();
+            self.refresh_layout(doc, language, tab, wrap);
+            if matches!(key, Key::Up | Key::Down)
+                && let Some(cmd) =
+                    [Command::CaretAbove, Command::CaretBelow]
+                        .into_iter()
+                        .find(|&cmd| {
+                            ui.keymap()
+                                .keys(cmd)
+                                .any(|s| ui.input().shortcuts.contains(&s))
+                        })
             {
-                self.lines.clear();
-                self.max_cells = 0;
-                self.cache_key = Some((doc.revision(), tab, wrap, name));
+                ui.take_key(key);
+                ui.trigger(cmd);
+                continue;
             }
             if key == Key::Tab {
                 let cycle = [Command::NextTab, Command::PreviousTab]
@@ -508,8 +688,6 @@ impl View {
                     continue;
                 }
             }
-            let caret = doc.selection().caret;
-            let (line, _) = doc.line_column(caret);
             let vertical = matches!(key, Key::Up | Key::Down | Key::PageUp | Key::PageDown);
             if cfg!(target_os = "macos") && matches!(key, Key::Up | Key::Down) {
                 // The modifier may already be released when this frame handles the key.
@@ -523,7 +701,7 @@ impl View {
                         doc.text().len_chars()
                     };
                     doc.move_to(edge, select);
-                    self.goal_cell = None;
+                    self.goal_cells.clear();
                     self.reveal = true;
                     changed = true;
                     continue;
@@ -532,51 +710,59 @@ impl View {
             match key {
                 Key::Left | Key::Right | Key::WordLeft | Key::WordRight => {
                     let forward = matches!(key, Key::Right | Key::WordRight);
-                    let range = doc.selection().range();
-                    let at = if !extend && !range.is_empty() {
-                        if forward { range.end } else { range.start }
-                    } else if matches!(key, Key::WordLeft | Key::WordRight) {
-                        doc.word_edge(caret, forward)
-                    } else {
-                        doc.boundary(caret, forward)
-                    };
-                    doc.move_to(at, extend);
+                    doc.map_selections(|doc, s| {
+                        let range = s.range();
+                        let at = if !extend && !range.is_empty() {
+                            if forward { range.end } else { range.start }
+                        } else if matches!(key, Key::WordLeft | Key::WordRight) {
+                            doc.word_edge(s.caret, forward)
+                        } else {
+                            doc.boundary(s.caret, forward)
+                        };
+                        Selection {
+                            anchor: if extend { s.anchor } else { at },
+                            caret: at,
+                        }
+                    });
                 }
                 Key::Up => self.vertical(doc, language, -1, extend),
                 Key::Down => self.vertical(doc, language, 1, extend),
                 Key::PageUp => self.vertical(doc, language, -(self.geometry.rows as isize), extend),
                 Key::PageDown => self.vertical(doc, language, self.geometry.rows as isize, extend),
-                Key::Home => doc.move_to(
-                    if !cfg!(target_os = "macos") && ui.input().command {
-                        0
+                Key::Home | Key::End => doc.map_selections(|doc, s| {
+                    let start = key == Key::Home;
+                    let at = if !cfg!(target_os = "macos") && ui.input().command {
+                        if start { 0 } else { doc.text().len_chars() }
                     } else {
-                        doc.at_line_column(line, 0)
-                    },
-                    extend,
-                ),
-                Key::End => doc.move_to(
-                    if !cfg!(target_os = "macos") && ui.input().command {
-                        doc.text().len_chars()
-                    } else {
-                        doc.at_line_column(line, usize::MAX)
-                    },
-                    extend,
-                ),
+                        doc.at_line_column(
+                            doc.line_column(s.caret).0,
+                            if start { 0 } else { usize::MAX },
+                        )
+                    };
+                    Selection {
+                        anchor: if extend { s.anchor } else { at },
+                        caret: at,
+                    }
+                }),
+                Key::Escape if doc.selections().count() > 1 => doc.clear_extra_selections(),
                 Key::Enter => doc.newline(),
-                Key::Tab if extend || !doc.selection().range().is_empty() => {
+                Key::Tab if extend || doc.selections().any(|s| !s.range().is_empty()) => {
                     doc.indent_lines(prefs.tab_width, extend)
                 }
-                Key::Tab => {
-                    self.caret_pos(doc, language);
-                    doc.insert(&" ".repeat(prefs.tab_width - self.visual_col % prefs.tab_width))
-                }
+                Key::Tab => doc.indent_carets(|doc, caret| {
+                    let (line, scalar) = doc.line_column(caret);
+                    let layout = self.line(doc, line, language);
+                    let col = layout.stop(layout.at_scalar(scalar)).cell;
+                    prefs.tab_width - col % prefs.tab_width
+                }),
                 Key::Backspace | Key::Delete => doc.delete(key == Key::Backspace),
                 Key::Undo => doc.undo(),
                 Key::Redo => doc.redo(),
                 Key::SelectAll => doc.select(0, doc.text().len_chars()),
                 Key::Copy | Key::Cut => {
-                    if !doc.selection().range().is_empty() {
-                        ui.copy_text(doc.selected_text());
+                    let text = doc.clipboard_selection();
+                    if !text.is_empty() {
+                        ui.copy_text(text);
                         if key == Key::Cut {
                             doc.insert("");
                         }
@@ -585,7 +771,7 @@ impl View {
                 _ => continue,
             }
             if !vertical {
-                self.goal_cell = None;
+                self.goal_cells.clear();
             }
             self.reveal = true;
             changed = true;
@@ -607,7 +793,6 @@ fn paint_text(
     y: f32,
 ) {
     let theme = *p.theme();
-    let dark = theme.is_dark();
     let mut index = layout.at_cell(origin).max(segment.start);
     if layout.stop(index).cell < origin {
         index += 1;
@@ -643,31 +828,7 @@ fn paint_text(
                 index += 1;
             }
         }
-        let color = match token {
-            Some(Token::Comment) => theme.muted_foreground,
-            Some(Token::Keyword) => {
-                if dark {
-                    Color::hex(0xb5a8ff)
-                } else {
-                    Color::hex(0x6740a2)
-                }
-            }
-            Some(Token::String) => {
-                if dark {
-                    Color::hex(0x85d5a8)
-                } else {
-                    Color::hex(0x167350)
-                }
-            }
-            Some(Token::Number) => {
-                if dark {
-                    Color::hex(0xf5b77c)
-                } else {
-                    Color::hex(0xa0511d)
-                }
-            }
-            None => theme.foreground,
-        };
+        let color = token_color(&theme, token);
         let x = g.gutter + (start.cell - origin) as f32 * g.cell;
         p.text(
             font,
@@ -676,4 +837,17 @@ fn paint_text(
             color,
         );
     }
+}
+
+fn token_color(theme: &Theme, token: Option<Token>) -> Color {
+    let (light, dark) = match token {
+        Some(Token::Heading | Token::Marker) => return theme.accent,
+        Some(Token::Comment) => return theme.muted_foreground,
+        Some(Token::Keyword | Token::Emphasis) => (0x6740a2, 0xb5a8ff),
+        Some(Token::String | Token::Code) => (0x167350, 0x85d5a8),
+        Some(Token::Number) => (0xa0511d, 0xf5b77c),
+        Some(Token::Link) => (0x245f9d, 0x8fbdff),
+        None => return theme.foreground,
+    };
+    Color::hex(if theme.is_dark() { dark } else { light })
 }
