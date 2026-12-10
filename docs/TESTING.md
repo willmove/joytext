@@ -130,6 +130,17 @@ Linux 原生执行格式检查、Clippy、18 项自动回归和发布构建，�
 
 34,450,000 字节的离屏视口样本在 240 次随机定位、输入和呈现中，中位耗时 0.355 ms，P95 为 0.629 ms。
 
+### Omarchy Hyprland AppImage 验收
+
+Apple M4 上以官方 Try Omarchy v1.5.0 镜像运行 ARM64 Omarchy `4.0.0.r8675.gf72858e`，来宾运行 Hyprland 0.57.2、Fcitx 5.1.24 和中文附加组件 5.1.16。两轮都直接运行 AppImage 并核对 FUSE 挂载。Hyprland 将 JoyText 窗口标记为 Wayland 客户端（`xwayland: false`）。修复后分别使用默认会话环境和移除 `DISPLAY` 的环境检查剪贴板。[官方镜像](https://github.com/omacom/try-omarchy/releases/tag/v1.5.0)
+
+| 用例 | 实测结果 |
+| --- | --- |
+| 启动和打开 | 命令行传入含空格的文件名，随后用 Ctrl+O 通过 Omarchy 的 Folio 文件选择器打开第二个文件。两个文件均显示为独立标签。 |
+| 编辑与保存 | Ctrl+S 写入现有文件。逐字节比较磁盘文件，确认中文、emoji、UTF-8 BOM 和 CRLF 保留。 |
+| 双向剪贴板 | 原 AppImage 在默认会话中无法与 `wl-copy` / `wl-paste` 交换文本。使用 Wayland 数据控制协议后，默认会话和移除 `DISPLAY` 的会话均通过复制粘贴。纯 Wayland 下也通过 Ctrl+X、Shift+Insert 和磁盘字节核对。 |
+| 中文拼音 | 在原 AppImage 和修复版中输入 `nihao`，光标处显示预编辑和候选窗。按空格选择「你好」，Ctrl+S 后确认只提交一次。Wayland 的 `commit_string` 和磁盘内容均已核对。 |
+
 ### 崩溃恢复
 
 在 X11 发布版中分别编辑一个 UTF-8 BOM、混合行尾的命名文件和一个未命名标签。确认两个副本已写入后向编辑器进程发送 `SIGKILL`。重新启动同一配置目录后，两个标签均恢复为未保存状态。保存命名标签后核对 BOM、混合行尾和新增文本，并确认只剩未命名副本。通过窗口关闭流程放弃未命名标签后，确认恢复目录中无副本。

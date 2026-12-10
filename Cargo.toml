@@ -24,6 +24,10 @@ unicode-segmentation = "1"
 unicode-width = "0.2"
 walkdir = "2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["event"] }
+wl-clipboard-rs = "0.9.5"
+
 [profile.release]
 lto = "thin"
 strip = "symbols"

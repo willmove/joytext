@@ -38,7 +38,7 @@ chmod +x "$image"
 "./$image"
 ```
 
-FUSE 无法挂载时，可运行 `"./$image" --appimage-extract-and-run`。AppImage 和二进制压缩包使用系统的 glibc（2.35 或更新）、Fontconfig、libxkbcommon 和桌面显示库。Omarchy 可在 Hyprland 会话中启动。纯 Wayland 下，剪贴板、输入法和拖放的已知限制记录在平台验收中。[AppImage 运行说明](https://docs.appimage.org/user-guide/run-appimages.html) · [Linux 桌面验收](docs/TESTING.md#linux-原生桌面验收)
+FUSE 无法挂载时，可运行 `"./$image" --appimage-extract-and-run`。AppImage 和二进制压缩包使用系统的 glibc（2.35 或更新）、Fontconfig、libxkbcommon 和桌面显示库。Omarchy 的 Hyprland 会话已通过 AppImage 启动、文件打开和保存、Wayland 文本剪贴板及 Fcitx 中文拼音测试。各平台的原生桌面功能和已知限制记录在平台验收中。[AppImage 运行说明](https://docs.appimage.org/user-guide/run-appimages.html) · [Omarchy 桌面验收](docs/TESTING.md#omarchy-hyprland-appimage-验收)
 
 ## 从源码运行
 

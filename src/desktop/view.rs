@@ -1,4 +1,5 @@
 use super::{
+    clipboard,
     commands::Command,
     line::{BidiRow, Line},
     settings::Settings,
@@ -647,9 +648,9 @@ impl View {
         }
         let mut changed = self.pointer(ui, &editor, doc, language);
         if let Some(ime) = ui.ime_on(&editor)
-            && !ime.text().is_empty()
+            && let Some(text) = clipboard::editor_input(ui, ime.text())
         {
-            doc.insert(ime.text());
+            doc.insert(&text);
             self.goal_cells.clear();
             self.reveal = true;
             changed = true;
@@ -763,7 +764,7 @@ impl View {
                 Key::Copy | Key::Cut => {
                     let text = doc.clipboard_selection();
                     if !text.is_empty() {
-                        ui.copy_text(text);
+                        clipboard::copy(ui, text);
                         if key == Key::Cut {
                             doc.insert("");
                         }

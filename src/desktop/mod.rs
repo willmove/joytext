@@ -1,3 +1,4 @@
+mod clipboard;
 mod commands;
 mod directory;
 mod help;
@@ -906,14 +907,14 @@ impl Editor {
                     Copy | Cut => {
                         let text = tab.doc.clipboard_selection();
                         if !text.is_empty() {
-                            ui.copy_text(text);
+                            clipboard::copy(ui, text);
                             if cmd == Cut {
                                 tab.doc.insert("");
                             }
                         }
                     }
                     Paste => {
-                        if let Some(text) = ui.clipboard_text() {
+                        if let Some(text) = clipboard::text(ui) {
                             tab.doc.insert(&text);
                         }
                     }
