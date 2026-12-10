@@ -13,9 +13,9 @@ cleanup() {
         kill "$app_pid" 2>/dev/null || true
         wait "$app_pid" 2>/dev/null || true
     fi
-    if [[ -n ${weston_pid:-} ]]; then
-        kill "$weston_pid" 2>/dev/null || true
-        wait "$weston_pid" 2>/dev/null || true
+    if [[ -n ${display_pid:-} ]]; then
+        kill "$display_pid" 2>/dev/null || true
+        wait "$display_pid" 2>/dev/null || true
     fi
     rm -r -- "$scratch"
 }
@@ -35,17 +35,26 @@ case "$backend" in
         unset DISPLAY
         weston --backend=headless-backend.so --use-pixman --socket=joytext-wayland --idle-time=0 \
             > weston.log 2>&1 &
-        weston_pid=$!
+        display_pid=$!
         for ((attempt = 0; attempt < 100; attempt++)); do
             [[ -S runtime/joytext-wayland ]] && break
-            kill -0 "$weston_pid"
+            kill -0 "$display_pid"
             sleep 0.1
         done
         [[ -S runtime/joytext-wayland ]]
         export WAYLAND_DISPLAY=joytext-wayland WAYLAND_DEBUG=client
         ;;
     x11)
-        : "${DISPLAY:?Run the X11 smoke test under xvfb-run or a desktop session}"
+        # -displayfd reports the display number after the server accepts connections.
+        Xvfb -displayfd 3 -screen 0 1060x710x24 -nolisten tcp 3>display.log >xvfb.log 2>&1 &
+        display_pid=$!
+        for ((attempt = 0; attempt < 100; attempt++)); do
+            [[ -s display.log ]] && break
+            kill -0 "$display_pid"
+            sleep 0.1
+        done
+        [[ -s display.log ]]
+        export DISPLAY=":$(<display.log)"
         ;;
     *)
         echo "Unknown desktop backend: $backend" >&2
@@ -64,7 +73,7 @@ for ((attempt = 0; attempt < 150; attempt++)); do
             echo 'JoyText opened the sample and drew a Wayland window.'
             exit 0
         fi
-    elif xdotool search --onlyvisible --name '^joytext smoke\.go.*JoyText$' > /dev/null; then
+    elif timeout 2s xdotool search --onlyvisible --name '^joytext smoke\.go.*JoyText$' > /dev/null; then
         echo 'JoyText opened the sample in an X11 window.'
         exit 0
     fi

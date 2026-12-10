@@ -51,24 +51,6 @@ jobs:
       - name: Smoke test the AppImage on Ubuntu Wayland
         if: runner.os == 'Linux'
         run: ./scripts/smoke-linux.sh wayland "./JoyText-linux-${{ matrix.arch }}.AppImage"
-      - name: Install and smoke test the package on Debian X11
-        if: runner.os == 'Linux'
-        env:
-          PACKAGE_ARCH: ${{ matrix.arch }}
-        run: |
-          docker run --rm -v "$PWD:/joytext:ro" -w /joytext -e PACKAGE_ARCH debian:12-slim bash -euxc '
-            apt-get update
-            apt-get install -y --no-install-recommends xvfb xauth xdotool fonts-dejavu-core \
-              "./JoyText-linux-$PACKAGE_ARCH.deb"
-            xvfb-run -a ./scripts/smoke-linux.sh x11 /usr/bin/joytext
-          '
-      - name: Smoke test the AppImage on Arch Linux Wayland
-        if: runner.os == 'Linux' && matrix.arch == 'x86_64'
-        run: |
-          docker run --rm -v "$PWD:/joytext:ro" -w /joytext archlinux:base bash -euxc '
-            pacman -Syu --noconfirm --needed weston fontconfig ttf-dejavu libxkbcommon
-            ./scripts/smoke-linux.sh wayland ./JoyText-linux-x86_64.AppImage
-          '
       - uses: actions/upload-artifact@v7
         if: github.ref == 'refs/heads/main'
         with:
@@ -76,3 +58,24 @@ jobs:
           path: JoyText-${{ matrix.platform }}-${{ matrix.arch }}.*
           if-no-files-found: error
           retention-days: 7
+      - name: Install and smoke test the package on Debian X11
+        timeout-minutes: 4
+        if: runner.os == 'Linux'
+        env:
+          PACKAGE_ARCH: ${{ matrix.arch }}
+        run: |
+          docker run --rm -v "$PWD:/joytext:ro" -w /joytext \
+            -e PACKAGE_ARCH -e DEBIAN_FRONTEND=noninteractive debian:12-slim bash -euxc '
+            apt-get -o APT::Update::Error-Mode=any update
+            apt-get install -y --no-install-recommends xvfb xdotool fonts-dejavu-core \
+              "./JoyText-linux-$PACKAGE_ARCH.deb"
+            timeout -k 5s 45s ./scripts/smoke-linux.sh x11 /usr/bin/joytext
+          '
+      - name: Smoke test the AppImage on Arch Linux Wayland
+        timeout-minutes: 4
+        if: runner.os == 'Linux' && matrix.arch == 'x86_64'
+        run: |
+          docker run --rm -v "$PWD:/joytext:ro" -w /joytext archlinux:base bash -euxc '
+            pacman -Syu --noconfirm --needed weston fontconfig ttf-dejavu libxkbcommon
+            timeout -k 5s 45s ./scripts/smoke-linux.sh wayland ./JoyText-linux-x86_64.AppImage
+          '
