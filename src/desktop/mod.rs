@@ -1,0 +1,717 @@
+mod commands;
+mod interface;
+mod line;
+mod settings;
+#[cfg(test)]
+mod tests;
+mod view;
+mod worker;
+
+use commands::Command;
+use cpui::{Color, FileDialog, FileDialogOutcome, Locale, Options, Theme, Ui};
+use joytext::{
+    document::Document,
+    search::{Matches, Query},
+    storage::{self, Expected, Fingerprint},
+};
+use settings::Settings;
+use std::{
+    collections::{HashMap, HashSet},
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use view::View;
+use worker::{Completion, Job, SearchOp, SearchTask, Worker};
+
+struct Tab {
+    id: u64,
+    name: String,
+    file: Option<(PathBuf, Fingerprint)>,
+    doc: Document,
+    view: View,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Tab(u64),
+    Window,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Panel {
+    Find,
+    Replace,
+    Line,
+}
+
+struct SearchCache {
+    id: u64,
+    revision: u64,
+    query: Query,
+    matches: Arc<Matches>,
+    current: Option<usize>,
+}
+const BACKGROUND_SEARCH_BYTES: usize = 1 << 20;
+
+pub struct Editor {
+    tabs: Vec<Tab>,
+    active: usize,
+    next_id: u64,
+    prefs: Settings,
+    config: Option<PathBuf>,
+    notice: String,
+    focus_editor: bool,
+    focus_field: bool,
+    panel: Option<Panel>,
+    query: Query,
+    replacement: String,
+    goto: String,
+    search: Option<SearchCache>,
+    initial: Vec<PathBuf>,
+    worker: Option<Worker>,
+    search_worker: Option<Worker>,
+    search_generation: Arc<AtomicU64>,
+    searching: bool,
+    opening: HashSet<PathBuf>,
+    saving: HashMap<u64, PathBuf>,
+    save_dialog: Option<u64>,
+    closing: Option<Target>,
+    prompt: Option<u64>,
+    discarded: Vec<(u64, u64)>,
+}
+
+impl Editor {
+    pub fn startup(files: Vec<PathBuf>) -> (Self, Options) {
+        let dir = std::env::var_os("JOYTEXT_CONFIG_DIR")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| dirs::config_dir().map(|p| p.join("joytext")));
+        let mut notice = String::new();
+        let prefs = dir
+            .as_deref()
+            .map(Settings::read)
+            .transpose()
+            .unwrap_or_else(|e| {
+                notice = format!("读取设置失败：{e}");
+                None
+            })
+            .unwrap_or_default();
+        let mut keymap = commands::keymap();
+        if let Some(dir) = &dir {
+            match fs::read_to_string(dir.join("keymap.conf")) {
+                Ok(text) => {
+                    let (map, warnings) = keymap.with_overrides::<Command>(&text);
+                    keymap = map;
+                    if let Some(warning) = warnings.first() {
+                        notice = format!("快捷键配置：{warning}");
+                    }
+                }
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    notice = format!("读取快捷键失败：{e}")
+                }
+                _ => {}
+            }
+        }
+        let options = Options::new("JoyText")
+            .size(1060, 710)
+            .min_size(560, 360)
+            .locale(Locale::zh_cn())
+            .appearance(prefs.mode.into())
+            .keymap(keymap)
+            .themes(
+                Theme::light().with_accent(Color::hex(0x176e71)),
+                Theme::dark().with_accent(Color::hex(0x72c9c1)),
+            );
+        (Self::new(prefs, dir, files, notice), options)
+    }
+    fn new(
+        prefs: Settings,
+        config: Option<PathBuf>,
+        initial: Vec<PathBuf>,
+        notice: String,
+    ) -> Self {
+        let mut app = Self {
+            tabs: vec![],
+            active: 0,
+            next_id: 1,
+            prefs,
+            config,
+            notice,
+            focus_editor: true,
+            focus_field: false,
+            panel: None,
+            query: Query::default(),
+            replacement: String::new(),
+            goto: String::new(),
+            search: None,
+            initial,
+            worker: None,
+            search_worker: None,
+            search_generation: Arc::default(),
+            searching: false,
+            opening: HashSet::new(),
+            saving: HashMap::new(),
+            save_dialog: None,
+            closing: None,
+            prompt: None,
+            discarded: vec![],
+        };
+        app.blank();
+        app
+    }
+    fn blank(&mut self) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.tabs.push(Tab {
+            id,
+            name: format!("未命名 {id}"),
+            file: None,
+            doc: Document::default(),
+            view: View::default(),
+        });
+        self.activate(self.tabs.len() - 1);
+    }
+    fn activate(&mut self, index: usize) {
+        self.active = index;
+        self.focus_editor = true;
+        self.search = None;
+        self.stop_search();
+    }
+    fn stop_search(&mut self) {
+        self.search_generation.fetch_add(1, Ordering::Relaxed);
+        self.searching = false;
+    }
+    fn persist_prefs(&mut self) {
+        if let Some(dir) = &self.config
+            && let Err(e) = self.prefs.write(dir)
+        {
+            self.notice = format!("写入设置失败：{e}");
+        }
+    }
+    fn remember(&mut self, path: PathBuf) {
+        self.prefs.remember(path);
+        self.persist_prefs();
+    }
+    fn by_id(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+    fn by_path(&self, path: &Path) -> Option<usize> {
+        self.tabs
+            .iter()
+            .position(|t| t.file.as_ref().is_some_and(|(p, _)| p == path))
+    }
+    fn submit(&mut self, ui: &Ui<'_>, job: Job) -> bool {
+        let slot = if matches!(job, Job::Search(_)) {
+            &mut self.search_worker
+        } else {
+            &mut self.worker
+        };
+        let worker = slot.get_or_insert_with(|| Worker::start(ui.waker()));
+        if worker.send.send(job).is_err() {
+            self.notice = "后台任务已中断".into();
+            *slot = None;
+            return false;
+        }
+        true
+    }
+    fn open(&mut self, ui: &Ui<'_>, path: PathBuf) {
+        let path = match storage::resolve(&path) {
+            Ok(path) => path,
+            Err(e) => {
+                self.notice = format!("打开 {} 失败：{e}", path.display());
+                return;
+            }
+        };
+        if let Some(index) = self.by_path(&path) {
+            self.activate(index);
+            return;
+        }
+        if self.opening.contains(&path) || self.saving.values().any(|p| p == &path) {
+            return;
+        }
+        if self.submit(ui, Job::Open(path.clone())) {
+            self.opening.insert(path);
+        }
+    }
+    fn open_dialog(&self, ui: &mut Ui<'_>) {
+        let mut dialog = FileDialog::open_files().title("打开文本文件");
+        if let Some((path, _)) = &self.tabs[self.active].file
+            && let Some(dir) = path.parent()
+        {
+            dialog = dialog.directory(dir);
+        }
+        ui.show_file_dialog("open", dialog);
+    }
+    fn request_save(&mut self, ui: &mut Ui<'_>, id: u64, save_as: bool) {
+        let Some(index) = self.by_id(id) else { return };
+        if self.saving.contains_key(&id) || self.save_dialog.is_some() {
+            return;
+        }
+        let tab = &self.tabs[index];
+        if !save_as && let Some((path, hash)) = tab.file.clone() {
+            self.write(ui, id, path, Expected::Original(hash));
+        } else {
+            let name = if tab.file.is_some() {
+                tab.name.clone()
+            } else {
+                format!("{}.txt", tab.name)
+            };
+            let mut dialog = FileDialog::save_file()
+                .title("保存文本文件")
+                .file_name(name);
+            if let Some((path, _)) = &tab.file
+                && let Some(dir) = path.parent()
+            {
+                dialog = dialog.directory(dir);
+            }
+            self.save_dialog = Some(id);
+            ui.show_file_dialog("save-as", dialog);
+        }
+    }
+    fn write(&mut self, ui: &Ui<'_>, id: u64, path: PathBuf, expected: Expected) {
+        let Some(index) = self.by_id(id) else { return };
+        if self.by_path(&path).is_some_and(|other| other != index)
+            || self.saving.values().any(|p| p == &path)
+            || self.opening.contains(&path)
+        {
+            self.notice = "此路径正由另一个标签使用，请选择其他文件名".into();
+            self.cancel_close();
+            return;
+        }
+        let snapshot = self.tabs[index].doc.snapshot();
+        if self.submit(
+            ui,
+            Job::Save {
+                id,
+                path: path.clone(),
+                expected,
+                snapshot,
+            },
+        ) {
+            self.saving.insert(id, path);
+        } else {
+            self.cancel_close();
+        }
+    }
+    fn dialog_results(&mut self, ui: &mut Ui<'_>) {
+        match ui.file_dialog_outcome("open") {
+            Some(FileDialogOutcome::Chosen(paths)) => {
+                for p in paths.iter().cloned() {
+                    self.open(ui, p);
+                }
+            }
+            Some(FileDialogOutcome::Unavailable) => {
+                self.notice = "系统文件选择器不可用；可拖入文件或通过启动参数打开".into()
+            }
+            _ => {}
+        }
+        if let Some(id) = self.save_dialog
+            && let Some(outcome) = ui.file_dialog_outcome("save-as")
+        {
+            self.save_dialog = None;
+            match outcome {
+                FileDialogOutcome::Chosen(paths) if !paths.is_empty() => {
+                    match storage::resolve(&paths[0]) {
+                        Ok(path) => {
+                            let original = self
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == id)
+                                .and_then(|t| t.file.as_ref())
+                                .filter(|(p, _)| p == &path);
+                            let expected = if let Some((_, hash)) = original {
+                                Expected::Original(*hash)
+                            } else if path.exists() {
+                                Expected::ConfirmedOverwrite
+                            } else {
+                                Expected::New
+                            };
+                            self.write(ui, id, path, expected);
+                        }
+                        Err(e) => {
+                            self.notice = format!("保存路径无效：{e}");
+                            self.cancel_close();
+                        }
+                    }
+                }
+                FileDialogOutcome::Unavailable => {
+                    self.notice = "系统保存对话框不可用".into();
+                    self.cancel_close();
+                }
+                _ => self.cancel_close(),
+            }
+        }
+    }
+    fn complete(&mut self, ui: &Ui<'_>, outcome: Completion) {
+        match outcome {
+            Completion::Opened(path, result) => {
+                self.opening.remove(&path);
+                match result {
+                    Err(err) => self.notice = format!("打开 {} 失败：{err}", path.display()),
+                    Ok(loaded) => {
+                        if let Some(index) = self.by_path(&loaded.path) {
+                            self.activate(index);
+                            return;
+                        }
+                        let reuse = self.tabs.len() == 1
+                            && self.tabs[0].file.is_none()
+                            && !self.tabs[0].doc.dirty()
+                            && self.tabs[0].doc.revision() == 0
+                            && self.save_dialog.is_none()
+                            && self.saving.is_empty();
+                        let id = self.next_id;
+                        self.next_id += 1;
+                        let tab = Tab {
+                            id,
+                            name: file_name(&loaded.path),
+                            doc: loaded.document,
+                            view: View::default(),
+                            file: Some((loaded.path.clone(), loaded.fingerprint)),
+                        };
+                        if reuse {
+                            self.tabs[0] = tab;
+                        } else {
+                            self.tabs.push(tab);
+                        }
+                        self.activate(self.tabs.len() - 1);
+                        self.notice.clear();
+                        self.remember(loaded.path);
+                    }
+                }
+            }
+            Completion::Saved {
+                id,
+                path,
+                revision,
+                result,
+            } => {
+                self.saving.remove(&id);
+                match result {
+                    Err(e) => {
+                        self.notice = format!("保存失败：{e}");
+                        self.cancel_close();
+                    }
+                    Ok(hash) => {
+                        if let Some(i) = self.by_id(id) {
+                            let tab = &mut self.tabs[i];
+                            tab.doc.mark_saved(revision);
+                            tab.name = file_name(&path);
+                            tab.file = Some((path.clone(), hash));
+                            self.notice = format!("已保存 {}", tab.name);
+                            self.remember(path);
+                        }
+                    }
+                }
+            }
+            Completion::Searched {
+                task,
+                result,
+                updated,
+            } => {
+                if task.serial != self.search_generation.load(Ordering::Relaxed) {
+                    return;
+                }
+                self.searching = false;
+                let tab = &mut self.tabs[self.active];
+                if task.id != tab.id
+                    || task.snapshot.revision != tab.doc.revision()
+                    || task.query != self.query
+                    || (!matches!(task.op, SearchOp::Find(_))
+                        && task.replacement != self.replacement)
+                    || (task.op == SearchOp::ReplaceOne
+                        && task.snapshot.selection != tab.doc.selection())
+                {
+                    self.notice = "文档或查询已改变，请重新查找".into();
+                    return;
+                }
+                match result {
+                    Err(e) => self.notice = e,
+                    Ok(matches) => {
+                        if task.op == SearchOp::ReplaceAll {
+                            if let Some(text) = updated {
+                                tab.doc.replace_buffer(text);
+                            }
+                            self.notice = format!("已替换 {} 处", matches.len());
+                            tab.view.reveal = true;
+                            self.search = None;
+                        } else {
+                            self.search = Some(SearchCache {
+                                id: tab.id,
+                                revision: tab.doc.revision(),
+                                query: task.query,
+                                matches,
+                                current: None,
+                            });
+                            self.apply_search(ui, task.op);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn cancel_close(&mut self) {
+        self.closing = None;
+        self.prompt = None;
+        self.discarded.clear();
+    }
+    fn remove(&mut self, id: u64) {
+        let Some(i) = self.by_id(id) else { return };
+        let active = self.tabs[self.active].id;
+        self.tabs.remove(i);
+        if self.tabs.is_empty() {
+            self.blank();
+        } else {
+            self.activate(self.by_id(active).unwrap_or(i.min(self.tabs.len() - 1)));
+        }
+    }
+    fn close_flow(&mut self, ui: &mut Ui<'_>) {
+        let Some(target) = self.closing else { return };
+        if self.save_dialog.is_some() {
+            return;
+        }
+        if match target {
+            Target::Window => !self.saving.is_empty(),
+            Target::Tab(id) => self.saving.contains_key(&id),
+        } {
+            return;
+        }
+        let needs_save = self.tabs.iter().find(|t| {
+            (target == Target::Window || target == Target::Tab(t.id))
+                && t.doc.dirty()
+                && !self.discarded.contains(&(t.id, t.doc.revision()))
+        });
+        let Some(tab) = needs_save else {
+            self.cancel_close();
+            match target {
+                Target::Window => ui.close_window(),
+                Target::Tab(id) => self.remove(id),
+            }
+            return;
+        };
+        let id = tab.id;
+        if self.prompt != Some(id) {
+            ui.open_dialog("unsaved");
+            self.prompt = Some(id);
+        }
+        let choice = ui
+            .dialog("unsaved")
+            .title("保存更改？")
+            .children(|ui| {
+                ui.text(format_args!("“{}”有未保存的更改。", tab.name));
+                ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                    if ui.button("取消").clicked() {
+                        Some(0)
+                    } else if ui.button("放弃更改").clicked() {
+                        Some(1)
+                    } else if ui.button("保存").primary().clicked() {
+                        Some(2)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .flatten();
+        if let Some(choice) = choice {
+            ui.close_dialog("unsaved");
+            self.prompt = None;
+            match choice {
+                1 => self.discarded.push((id, tab.doc.revision())),
+                2 => self.request_save(ui, id, false),
+                _ => self.cancel_close(),
+            }
+            ui.request_repaint();
+        } else if !ui.is_dialog_open("unsaved") {
+            self.cancel_close();
+        }
+    }
+    fn show_panel(&mut self, panel: Panel) {
+        self.panel = Some(panel);
+        self.focus_field = true;
+        self.focus_editor = false;
+        let doc = &self.tabs[self.active].doc;
+        if panel == Panel::Line {
+            self.goto = (doc.line_column(doc.selection().caret).0 + 1).to_string();
+        } else if !doc.selection().range().is_empty() && doc.selection().range().len() <= 1024 {
+            let selected = doc.selected_text();
+            if !selected.contains(['\r', '\n']) {
+                self.query.pattern = selected;
+            }
+        }
+    }
+    fn search_action(&mut self, ui: &Ui<'_>, op: SearchOp) {
+        self.stop_search();
+        if self.query.pattern.is_empty() {
+            if self.panel.is_none() {
+                self.show_panel(Panel::Find);
+            }
+            self.notice = "请输入查找内容".into();
+            return;
+        }
+        let tab = &self.tabs[self.active];
+        let cached = self.search.as_ref().filter(|c| {
+            c.id == tab.id && c.revision == tab.doc.revision() && c.query == self.query
+        });
+        if tab.doc.text().len_bytes() >= BACKGROUND_SEARCH_BYTES
+            && (cached.is_none() || op == SearchOp::ReplaceAll)
+        {
+            let task = SearchTask {
+                id: tab.id,
+                serial: self.search_generation.load(Ordering::Relaxed),
+                generation: self.search_generation.clone(),
+                snapshot: tab.doc.snapshot(),
+                query: self.query.clone(),
+                replacement: self.replacement.clone(),
+                op,
+                cached: cached.map(|c| c.matches.clone()),
+            };
+            self.searching = self.submit(ui, Job::Search(Box::new(task)));
+            return;
+        }
+        if cached.is_none() {
+            match Matches::build(&tab.doc, &self.query) {
+                Ok(matches) => {
+                    self.search = Some(SearchCache {
+                        id: tab.id,
+                        revision: tab.doc.revision(),
+                        query: self.query.clone(),
+                        matches: Arc::new(matches),
+                        current: None,
+                    })
+                }
+                Err(e) => {
+                    self.search = None;
+                    self.notice = e;
+                    return;
+                }
+            }
+        }
+        self.apply_search(ui, op);
+    }
+    fn find_ready(&mut self, forward: bool) {
+        let cache = self.search.as_mut().unwrap();
+        let tab = &mut self.tabs[self.active];
+        let repeat = cache
+            .current
+            .is_some_and(|i| cache.matches.char_range(&tab.doc, i) == tab.doc.selection().range());
+        if let Some(index) = cache.matches.locate(&tab.doc, forward, repeat) {
+            let range = cache.matches.char_range(&tab.doc, index);
+            tab.doc.select(range.start, range.end);
+            cache.current = Some(index);
+            tab.view.reveal = true;
+            self.notice = format!("第 {} / {} 个匹配", index + 1, cache.matches.len());
+        } else {
+            self.notice = "没有找到匹配项".into();
+        }
+    }
+    fn apply_search(&mut self, ui: &Ui<'_>, op: SearchOp) {
+        if let SearchOp::Find(forward) = op {
+            self.find_ready(forward);
+            return;
+        }
+        let cache = self.search.as_mut().unwrap();
+        let tab = &mut self.tabs[self.active];
+        if op == SearchOp::ReplaceAll {
+            let n = cache.matches.len();
+            cache.matches.replace_all(&mut tab.doc, &self.replacement);
+            self.notice = format!("已替换 {n} 处");
+        } else if let Some(index) = cache.matches.exact(&tab.doc)
+            && (!tab.doc.selection().range().is_empty() || cache.current == Some(index))
+        {
+            let text = cache.matches.replacement(index, &self.replacement);
+            let empty = tab.doc.selection().range().is_empty();
+            let at_end = tab.doc.selection().caret == tab.doc.text().len_chars();
+            tab.doc.insert(&text);
+            if empty && !at_end {
+                tab.doc
+                    .move_to(tab.doc.boundary(tab.doc.selection().caret, true), false);
+            }
+            self.search = None;
+            self.search_action(ui, SearchOp::Find(true));
+        } else {
+            self.find_ready(true);
+        }
+        self.tabs[self.active].view.reveal = true;
+    }
+    fn jump(&mut self) {
+        let tab = &mut self.tabs[self.active];
+        match self.goto.trim().parse::<usize>() {
+            Ok(n) if n > 0 && n <= tab.doc.text().len_lines() => {
+                tab.doc.move_to(tab.doc.at_line_column(n - 1, 0), false);
+                tab.view.reveal = true;
+                self.panel = None;
+                self.focus_editor = true;
+                self.notice.clear();
+            }
+            _ => self.notice = format!("请输入 1 至 {} 之间的行号", tab.doc.text().len_lines()),
+        }
+    }
+    fn command(&mut self, cmd: Command, ui: &mut Ui<'_>) {
+        use Command::*;
+        let tab = &mut self.tabs[self.active];
+        let id = tab.id;
+        match cmd {
+            New => self.blank(),
+            Open => self.open_dialog(ui),
+            Save | SaveAs => self.request_save(ui, id, cmd == SaveAs),
+            Close => self.closing = Some(Target::Tab(id)),
+            Quit => self.closing = Some(Target::Window),
+            NextTab | PreviousTab => {
+                let n = self.tabs.len();
+                self.activate((self.active + if cmd == NextTab { 1 } else { n - 1 }) % n);
+            }
+            Find => self.show_panel(Panel::Find),
+            Replace => self.show_panel(Panel::Replace),
+            Next | Previous => self.search_action(ui, SearchOp::Find(cmd == Next)),
+            GoTo => self.show_panel(Panel::Line),
+            Numbers | Wrap | ZoomIn | ZoomOut | ZoomReset => {
+                match cmd {
+                    Numbers => self.prefs.numbers = !self.prefs.numbers,
+                    Wrap => self.prefs.wrap = !self.prefs.wrap,
+                    ZoomIn => self.prefs.font_size = (self.prefs.font_size + 1).min(32),
+                    ZoomOut => self.prefs.font_size = (self.prefs.font_size - 1).max(10),
+                    _ => self.prefs.font_size = 15,
+                }
+                tab.view.reveal = true;
+                self.persist_prefs();
+            }
+            _ => {
+                match cmd {
+                    Undo => tab.doc.undo(),
+                    Redo => tab.doc.redo(),
+                    Copy | Cut => {
+                        if !tab.doc.selection().range().is_empty() {
+                            ui.copy_text(tab.doc.selected_text());
+                            if cmd == Cut {
+                                tab.doc.insert("");
+                            }
+                        }
+                    }
+                    Paste => {
+                        if let Some(text) = ui.clipboard_text() {
+                            tab.doc.insert(&text);
+                        }
+                    }
+                    SelectAll => tab.doc.select(0, tab.doc.text().len_chars()),
+                    Duplicate => tab.doc.duplicate_line(),
+                    Trim => tab.doc.trim_line_ends(),
+                    Upper | Lower => tab.doc.change_case(cmd == Upper),
+                    _ => unreachable!(),
+                }
+                tab.view.reveal = true;
+                self.focus_editor = true;
+            }
+        }
+        ui.request_repaint();
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}

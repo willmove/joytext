@@ -1,0 +1,347 @@
+use super::*;
+use cpui::{
+    App, Context, FrameOutput, Key, Offscreen, Shortcut, Window,
+    accesskit::{Action as AccessAction, ActionRequest, TreeId},
+};
+use std::time::{Duration, Instant};
+
+struct Desktop {
+    app: Editor,
+    ctx: Context,
+    screen: Offscreen,
+}
+impl Desktop {
+    fn new() -> Self {
+        let mut ctx = Context::new(Theme::light());
+        ctx.set_locale(Locale::zh_cn());
+        ctx.set_keymap(commands::keymap());
+        let mut desktop = Self {
+            app: Editor::new(Settings::default(), None, vec![], String::new()),
+            ctx,
+            screen: Offscreen::new(860.0, 520.0, 1.0).unwrap(),
+        };
+        desktop.frame();
+        desktop.frame();
+        desktop
+    }
+    fn frame(&mut self) -> FrameOutput {
+        self.ctx.frame(&mut self.screen, &mut self.app)
+    }
+    fn shortcut(&mut self, key: &str) -> FrameOutput {
+        self.ctx.input.shortcuts.push(Shortcut::parse(key).unwrap());
+        self.frame()
+    }
+    fn type_text(&mut self, text: &str) {
+        self.ctx.input.text.push_str(text);
+        self.frame();
+        self.frame();
+    }
+    fn key(&mut self, key: Key) {
+        self.ctx.input.push_key(key);
+        self.frame();
+        self.frame();
+    }
+    fn click(&mut self, name: &str) {
+        let tree = self.ctx.accessibility();
+        let (id, _) = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(name))
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing {name}, labels {:?}",
+                    tree.nodes
+                        .iter()
+                        .filter_map(|(_, n)| n.label())
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert!(self.ctx.accessibility_action(ActionRequest {
+            action: AccessAction::Click,
+            target_tree: TreeId::ROOT,
+            target_node: *id,
+            data: None,
+        }));
+        self.frame();
+        self.frame();
+    }
+    fn drain(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.app.opening.is_empty() || !self.app.saving.is_empty() || self.app.searching {
+            assert!(Instant::now() < deadline, "I/O did not finish");
+            std::thread::sleep(Duration::from_millis(3));
+            self.frame();
+        }
+    }
+}
+
+#[test]
+fn native_canvas_input_search_and_tab_focus() {
+    let mut d = Desktop::new();
+    assert!(d.frame().ime);
+    d.ctx.input.preedit = "ni".into();
+    d.frame();
+    assert_eq!(d.app.tabs[0].doc.text().len_chars(), 0);
+    d.ctx.input.preedit.clear();
+    d.type_text("中e\u{301}🦀");
+    d.key(Key::Backspace);
+    assert_eq!(d.app.tabs[0].doc.text(), "中e\u{301}");
+    d.key(Key::Undo);
+    d.shortcut("mod-n");
+    d.frame();
+    d.type_text("second");
+    assert_eq!(d.app.tabs[1].doc.text(), "second");
+    d.shortcut("mod-[");
+    d.frame();
+    assert_eq!(d.app.active, 0);
+    assert_eq!(d.app.tabs[0].doc.text(), "中e\u{301}🦀");
+    d.shortcut("mod-f");
+    d.frame();
+    d.type_text("🦀");
+    d.key(Key::Enter);
+    assert_eq!(d.app.tabs[0].doc.selected_text(), "🦀");
+    d.key(Key::Escape);
+    assert!(d.app.panel.is_none());
+    d.type_text("尾");
+    assert_eq!(d.app.tabs[0].doc.text(), "中e\u{301}尾");
+    assert!(!d.app.close_requested(Window::MAIN));
+    d.frame();
+    d.click("取消");
+    assert!(d.app.closing.is_none());
+    assert_eq!(d.app.tabs.len(), 2);
+}
+
+#[test]
+fn dialog_io_uses_document_id_and_written_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.txt");
+    let mut d = Desktop::new();
+    d.type_text("已提交");
+    let dialog = d.shortcut("mod-shift-s").file_dialog.unwrap().0;
+    // The result still belongs to the document that started the picker.
+    d.app.blank();
+    d.ctx.input.file_dialog = Some((dialog, vec![path.clone()]));
+    d.frame();
+    d.app.tabs[0].doc.insert("，继续写");
+    d.drain();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "已提交");
+    assert!(d.app.tabs[0].doc.dirty());
+    assert!(d.app.tabs[1].file.is_none());
+    d.ctx.input.dropped.push(path.clone());
+    d.frame();
+    assert_eq!(d.app.active, 0);
+    assert_eq!(d.app.tabs.len(), 2);
+    fs::write(&path, "外部更改").unwrap();
+    d.shortcut("mod-s");
+    d.drain();
+    assert!(d.app.notice.contains("其他程序"), "{}", d.app.notice);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "外部更改");
+    assert!(d.app.tabs[0].doc.dirty());
+    d.shortcut("mod-w");
+    d.frame();
+    d.click("放弃更改");
+    assert_eq!(d.app.tabs.len(), 1);
+    let pick = d.shortcut("mod-o").file_dialog.unwrap().0;
+    d.ctx.input.file_dialog = Some((pick, vec![path]));
+    d.frame();
+    d.drain();
+    assert_eq!(d.app.tabs[d.app.active].doc.text(), "外部更改");
+}
+
+#[test]
+fn wrapping_and_cell_positions_share_grapheme_boundaries() {
+    let line = line::Line::new("汉\te\u{301}👩‍🚀x".into(), &joytext::syntax::PLAIN, 4, 5);
+    assert_eq!(line.parts(), 2);
+    assert_eq!(line.stop(line.segment(1).start).cell, 5);
+    assert_eq!(line.stop(line.at_scalar(3)).cell, 4);
+    assert_eq!(line.stop(line.nearest(1, 1.6)).scalar, 7);
+    let mut d = Desktop::new();
+    d.type_text(&"A中".repeat(160));
+    d.shortcut("mod-alt-w");
+    d.frame();
+    assert!(d.app.prefs.wrap);
+    let end = d.app.tabs[0].doc.selection().caret;
+    d.key(Key::Up);
+    assert!(d.app.tabs[0].doc.selection().caret < end);
+    d.key(Key::Down);
+    assert_eq!(d.app.tabs[0].doc.selection().caret, end);
+}
+
+#[test]
+fn clipboard_indentation_and_pointer_work_in_a_small_window() {
+    let mut d = Desktop::new();
+    d.screen = Offscreen::new(560.0, 360.0, 1.0).unwrap();
+    d.frame();
+    d.frame();
+    d.type_text("汉");
+    d.key(Key::Tab);
+    d.type_text("A");
+    assert_eq!(d.app.tabs[0].doc.text(), "汉  A");
+    d.key(Key::SelectAll);
+    d.ctx.input.push_key(Key::Copy);
+    assert_eq!(d.frame().clipboard.as_deref(), Some("汉  A"));
+    d.ctx.input.push_key(Key::Cut);
+    assert_eq!(d.frame().clipboard.as_deref(), Some("汉  A"));
+    assert_eq!(d.app.tabs[0].doc.text(), "");
+    d.ctx
+        .input
+        .shortcuts
+        .push(Shortcut::parse("mod-v").unwrap());
+    d.type_text("a\nb\nc");
+    assert_eq!(d.app.tabs[0].doc.text().len_lines(), 3);
+    let tree = d.ctx.accessibility();
+    let bounds = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("文本编辑区"))
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    d.ctx.input.pointer = Some((bounds.x0 as f32 + 104.0, bounds.y0 as f32 + 12.0));
+    d.ctx.input.pressed = true;
+    d.ctx.input.down = true;
+    d.frame();
+    d.ctx.input.down = false;
+    d.ctx.input.released = true;
+    d.frame();
+    let doc = &d.app.tabs[0].doc;
+    assert_eq!(doc.line_column(doc.selection().caret), (0, 1));
+    d.shortcut("mod-n");
+    d.frame();
+    d.ctx.input.command = true;
+    d.ctx.input.push_key(Key::Tab);
+    d.shortcut("mod-tab");
+    d.ctx.input.command = false;
+    d.frame();
+    assert_eq!(d.app.active, 0);
+    assert_eq!(d.app.tabs[1].doc.text().len_chars(), 0);
+}
+
+#[test]
+fn preferences_and_stable_key_bindings() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut prefs = Settings {
+        wrap: true,
+        ..Settings::default()
+    };
+    prefs.remember(dir.path().join("a.txt"));
+    prefs.write(dir.path()).unwrap();
+    let loaded = Settings::read(dir.path()).unwrap();
+    assert!(loaded.wrap);
+    assert_eq!(loaded.recent, prefs.recent);
+    let (keys, issues) = commands::keymap().with_overrides::<Command>("search.find = mod-k");
+    assert!(issues.is_empty());
+    let mut d = Desktop::new();
+    d.ctx.set_keymap(keys);
+    d.shortcut("mod-k");
+    assert!(d.app.panel == Some(Panel::Find));
+}
+
+#[test]
+fn go_to_line_and_cancel_after_discarding_during_quit() {
+    let mut d = Desktop::new();
+    d.type_text("一\n二\n三");
+    d.shortcut("mod-g");
+    d.frame();
+    d.type_text("2");
+    d.key(Key::Enter);
+    assert_eq!(
+        d.app.tabs[0]
+            .doc
+            .line_column(d.app.tabs[0].doc.selection().caret),
+        (1, 0)
+    );
+    d.shortcut("mod-n");
+    d.frame();
+    d.type_text("第二个标签");
+    assert!(!d.app.close_requested(Window::MAIN));
+    d.frame();
+    d.click("放弃更改");
+    d.click("取消");
+    assert!(d.app.closing.is_none());
+    assert_eq!(d.app.tabs.len(), 2);
+    assert!(d.app.tabs.iter().all(|t| t.doc.dirty()));
+}
+
+#[test]
+fn large_background_replace_and_stale_completion() {
+    let mut d = Desktop::new();
+    let raw = "marker first\r\n".repeat(80_000);
+    d.app.tabs[0].doc = Document::new(&raw, joytext::document::Encoding::Utf8);
+    d.app.tabs[0].view = View::default();
+    d.shortcut("mod-h");
+    d.frame();
+    d.type_text("marker");
+    d.app.replacement = "new".into();
+    d.click("全部替换");
+    d.drain();
+    assert_eq!(d.app.tabs[0].doc.text().line(40000), "new first\r\n");
+    d.app.tabs[0].doc.undo();
+    assert_eq!(d.app.tabs[0].doc.text(), raw.as_str());
+
+    let tab = &mut d.app.tabs[0];
+    let task = SearchTask {
+        id: tab.id,
+        serial: d.app.search_generation.load(Ordering::Relaxed),
+        generation: d.app.search_generation.clone(),
+        snapshot: tab.doc.snapshot(),
+        query: d.app.query.clone(),
+        replacement: d.app.replacement.clone(),
+        op: SearchOp::ReplaceAll,
+        cached: None,
+    };
+    tab.doc.insert("后来输入");
+    let (done, results) = std::sync::mpsc::channel();
+    let completion = Completion::Searched {
+        task: Box::new(task),
+        result: Ok(Arc::new(
+            Matches::build(&Document::default(), &d.app.query).unwrap(),
+        )),
+        updated: Some(ropey::Rope::new()),
+    };
+    done.send(completion).unwrap();
+    d.app.search_worker = Some(Worker {
+        send: std::sync::mpsc::channel().0,
+        results,
+    });
+    d.frame();
+    assert!(
+        d.app.tabs[0]
+            .doc
+            .text()
+            .line(0)
+            .to_string()
+            .starts_with("后来输入")
+    );
+    assert!(d.app.notice.contains("已改变"));
+}
+
+#[test]
+#[ignore = "release-mode viewport timing"]
+fn viewport_latency() {
+    let mut d = Desktop::new();
+    let raw = "2026-12-10 INFO 工程记录 editor.log status=ready for editing\n".repeat(530_000);
+    d.app.tabs[0].doc = Document::new(&raw, joytext::document::Encoding::Utf8);
+    d.app.tabs[0].view = View::default();
+    d.frame();
+    let mut times = Vec::new();
+    for n in 0..240 {
+        let tab = &mut d.app.tabs[0];
+        tab.doc
+            .move_to(tab.doc.at_line_column((n * 104729) % 530_000, 8), false);
+        tab.view.reveal = true;
+        d.ctx.input.text.push('中');
+        let start = Instant::now();
+        d.frame();
+        d.frame();
+        times.push(start.elapsed().as_micros());
+    }
+    times.sort_unstable();
+    println!(
+        "{} bytes / 530000 lines / 860x520 pixels / 240 random edit + present samples: median {} us, p95 {} us",
+        raw.len(),
+        times[120],
+        times[228]
+    );
+}
