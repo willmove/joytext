@@ -1,4 +1,4 @@
-use super::{Language, PLAIN, Spans, State, lex_line};
+use super::{Language, Spans, State, lex_line};
 use crate::document::{Document, line_body};
 use ropey::Rope;
 use std::{borrow::Cow, collections::BTreeMap};
@@ -16,7 +16,7 @@ pub struct SyntaxCache {
 
 impl SyntaxCache {
     pub fn update(&mut self, doc: &Document, language: &'static Language) {
-        if language == &PLAIN {
+        if !language.is_stateful() {
             *self = Self::default();
             return;
         }
@@ -58,12 +58,12 @@ impl SyntaxCache {
         // For sequential viewport lines, keep using the live parser state.
         let known = index.min(self.frontier);
         let (checkpoint, state) = self.checkpoint_before(known);
-        if self.cursor.0 > index || self.cursor.0 < checkpoint {
-            let from = if state.is_some_and(|state| state.grammar.is_some()) {
-                checkpoint
-            } else {
-                known
-            };
+        let grammar = state.is_some_and(|state| state.grammar.is_some());
+        if self.cursor.0 > index
+            || self.cursor.0 < checkpoint
+            || (!grammar && self.cursor.0 < known)
+        {
+            let from = if grammar { checkpoint } else { known };
             self.cursor = (from, state.cloned().unwrap_or_default());
         }
         if self.cursor.0 < index {

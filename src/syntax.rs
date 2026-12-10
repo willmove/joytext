@@ -126,6 +126,14 @@ pub const LANGUAGES: &[Language] = &{
 };
 
 impl Language {
+    fn is_stateful(&self) -> bool {
+        self.grammar.is_some()
+            || self == &MARKDOWN
+            || ["rs", "cpp", "js", "py", "toml"]
+                .iter()
+                .any(|extension| self.extensions.contains(extension))
+    }
+
     pub fn matches_query(&self, query: &str) -> bool {
         let query = query.strip_prefix('.').unwrap_or(query);
         std::iter::once(self.name)
