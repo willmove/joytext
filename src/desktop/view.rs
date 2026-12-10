@@ -1,5 +1,7 @@
 use super::{commands::Command, line::Line, settings::Settings};
-use cpui::{Color, CursorIcon, Font, Key, Painter, Rect, Response, Sizing, Ui, accesskit::Role};
+use cpui::{
+    Color, CursorIcon, Font, Key, Painter, Rect, Response, Shortcut, Sizing, Ui, accesskit::Role,
+};
 use joytext::{
     document::Document,
     syntax::{Language, Token},
@@ -509,6 +511,24 @@ impl View {
             let caret = doc.selection().caret;
             let (line, _) = doc.line_column(caret);
             let vertical = matches!(key, Key::Up | Key::Down | Key::PageUp | Key::PageDown);
+            if cfg!(target_os = "macos") && matches!(key, Key::Up | Key::Down) {
+                // The modifier may already be released when this frame handles the key.
+                let shortcut = Shortcut::command(key);
+                let shortcuts = &ui.input().shortcuts;
+                let select = shortcuts.contains(&shortcut.shift());
+                if select || shortcuts.contains(&shortcut) {
+                    let edge = if key == Key::Up {
+                        0
+                    } else {
+                        doc.text().len_chars()
+                    };
+                    doc.move_to(edge, select);
+                    self.goal_cell = None;
+                    self.reveal = true;
+                    changed = true;
+                    continue;
+                }
+            }
             match key {
                 Key::Left | Key::Right | Key::WordLeft | Key::WordRight => {
                     let forward = matches!(key, Key::Right | Key::WordRight);
@@ -521,12 +541,6 @@ impl View {
                         doc.boundary(caret, forward)
                     };
                     doc.move_to(at, extend);
-                }
-                Key::Up if cfg!(target_os = "macos") && ui.input().command => {
-                    doc.move_to(0, extend)
-                }
-                Key::Down if cfg!(target_os = "macos") && ui.input().command => {
-                    doc.move_to(doc.text().len_chars(), extend)
                 }
                 Key::Up => self.vertical(doc, language, -1, extend),
                 Key::Down => self.vertical(doc, language, 1, extend),

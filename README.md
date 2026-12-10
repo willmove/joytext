@@ -1,5 +1,7 @@
 # JoyText
 
+<img src="assets/joytext-window.png" alt="JoyText 应用图标" width="96">
+
 JoyText 是使用 Rust 与 CPUI 构建的原生桌面文本编辑器。它使用 CPU 绘制界面，按可见行排版，支持中文输入、多标签编辑、源码着色和大日志检索。
 
 ![Windows 上打开 Cargo.toml 的 JoyText 窗口](docs/windows-desktop.png)
@@ -13,6 +15,15 @@ cargo run --locked --release -- Cargo.toml src/main.rs
 ```
 
 省略文件参数会打开空白标签。Windows 发布程序位于 `target/release/joytext.exe`，Linux 和 macOS 的程序位于 `target/release/joytext`。Windows 使用 MSVC 工具链，macOS 需要 Xcode Command Line Tools。Linux 桌面使用系统字体和 X11 或 Wayland，文件选择优先使用桌面门户，也可使用 zenity 或 kdialog。[CPUI 平台说明](https://github.com/DEEIX-AI/cpui#platforms)
+
+在 macOS 上运行以下命令可构建并启动带 Finder 和 Dock 图标的原生应用包。脚本末行输出应用包路径。默认位于 `target/macos/JoyText.app`，可从 Finder 双击启动。
+
+```sh
+./scripts/bundle-macos.sh
+open target/macos/JoyText.app
+```
+
+应用包使用本地临时签名（ad hoc）。打包脚本从 `assets/joytext.png` 生成多分辨率 ICNS。窗口图标使用同一图稿的 128 像素版本 `assets/joytext-window.png`。
 
 ## 编辑与保存
 
@@ -32,11 +43,13 @@ Mod 在 Windows 和 Linux 上为 Ctrl，在 macOS 上为 Command。
 | 操作 | 快捷键 |
 | --- | --- |
 | 新建、打开、保存、另存为 | Mod+N、Mod+O、Mod+S、Mod+Shift+S |
-| 关闭标签、切换标签 | Mod+W、Mod+Tab、Mod+Shift+Tab |
+| 关闭标签、退出 | Mod+W、Mod+Q |
+| 下一个标签、上一个标签 | macOS 用 ⌘+]、⌘+[。Windows 和 Linux 用 Ctrl+Tab、Ctrl+Shift+Tab |
 | 撤销、重做 | Mod+Z、Mod+Shift+Z |
 | 查找、替换、下一个、上一个 | Mod+F、Mod+H、F3、Shift+F3 |
 | 在目录中查找 | Mod+Shift+F |
 | 转到行、复制当前行 | Mod+G、Mod+D |
+| 转到文首、文末（macOS） | ⌘+↑、⌘+↓。按住 Shift 可扩选 |
 | 缩进、减少缩进 | Tab、Shift+Tab |
 | 自动折行、放大、缩小、恢复字号 | Mod+Alt+W、Mod+=、Mod+-、Mod+0 |
 

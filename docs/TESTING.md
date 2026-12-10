@@ -41,6 +41,14 @@ cargo build --release --locked
 pwsh.exe -File ./scripts/smoke-windows.ps1
 ```
 
+macOS 桌面验收使用本机发布应用包，可用独立配置目录启动。
+
+```sh
+./scripts/bundle-macos.sh
+codesign --verify --strict target/macos/JoyText.app
+open -n --env "JOYTEXT_CONFIG_DIR=$(mktemp -d)" target/macos/JoyText.app
+```
+
 ## 2026-12-10 验证记录
 
 本机使用 Windows 11 x64、Intel Core Ultra 9 285H、Rust 1.98.1 和 CPUI 0.2.0。下表为本机发布构建的单轮采样。文件在同一轮实验中刚刚生成，操作系统文件缓存会影响读写时间。
@@ -58,9 +66,35 @@ pwsh.exe -File ./scripts/smoke-windows.ps1
 | --- | --- | --- |
 | Windows x64 | 格式和 Clippy 检查、13 项自动回归、单独运行的视口基准、发布构建。真实窗口通过系统文件选择器打开中文样本、替换两处文本、保存并核对磁盘内容、正常关闭。 | 在不同 DPI 和真实输入法上人工检查候选位置及拖选体验 |
 | Linux x86_64 | Windows 主机交叉目标检查，另有本机发布构建与 X11、Wayland 逐项验收记录 | 见下方 Linux 剩余项 |
-| macOS ARM64 | `cargo check --locked --all-targets --target aarch64-apple-darwin` | 原生链接和运行、Command 快捷键、输入法和系统对话框 |
+| macOS ARM64 | 格式和 Clippy 检查、19 项自动回归、发布应用包签名校验、原生桌面逐项验收 | — |
 
-三平台 CI 在各自原生 runner 上执行格式、Clippy、测试和发布构建。上表中的 macOS 结果来自 Windows 主机的交叉目标检查。[CI 工作流](../.github/workflows/ci.yml)
+三平台 CI 在各自原生 runner 上执行格式、Clippy、测试和发布构建。macOS runner 也生成并校验 `.app`。[CI 工作流](../.github/workflows/ci.yml)
+
+### macOS 原生桌面验收
+
+Mac mini（Apple M4，ARM64），macOS 27.2.1（26B131），Rust 1.98.1，CPUI 0.2.0。通过 Launch Services 运行应用包内的发布二进制，使用临时配置和测试文件。
+
+| 用例 | 实测结果 |
+| --- | --- |
+| 文件选择、编辑及保存 | 通过。⌘+O 取消后保留当前标签，再次打开并选取含中文文件名的样本。编辑后用 ⌘+S 写入，比较磁盘字节并重开，确认 UTF-8 BOM 和混合 CRLF/LF 保留。 |
+| 系统剪贴板 | 通过。用 ⌘+A、⌘+C、⌘+V 在系统「文本编辑」与 JoyText 之间双向复制粘贴，并核对含中文及 emoji 的接收文件。 |
+| 简体拼音输入法 | 通过。输入 `nihao`，预编辑留在光标处，系统候选窗出现在编辑行下方。按空格选择「你好」，写入后逐字节确认仅提交一次。首次 JoyText 与系统「文本编辑」均直接收到拉丁字母，重启系统简体拼音输入服务后复验通过。[候选窗截图](macos-pinyin.png) |
+| 双文件拖放 | 通过。从 Finder 选中两个 `.txt` 文件并一次拖入编辑区，应用打开两个独立标签。 |
+| 脏标签与退出 | 通过。⌘+W 对脏标签提示确认。点原生窗口关闭按钮后取消，保留两个脏标签，再次关闭时逐项放弃，原文件字节保持一致。⌘+Q 取消后保留脏标签。再次 ⌘+Q 并选择保存，数据落盘后应用退出。 |
+| Command 快捷键 | 通过。覆盖 ⌘+N、⌘+O、⌘+S、⌘+W、⌘+Q、⌘+Z、⌘+Shift+Z、⌘+[、⌘+]、⌘+↑、⌘+↓ 和相应的 Shift 扩选。文首和文末跳转使用按键发生时的修饰键，快速松开 Command 后仍按预期跳转。 |
+
+#### 应用图标与打包
+
+`JoyText.app` 内的 ARM64 发布二进制为 7,105,440 字节（约 6.78 MiB）。应用包从透明母图生成 16 至 1024 像素的 ICNS 表示，使用临时签名并通过 `codesign --verify --strict`。在 Finder 图标视图和运行时 Dock 核对了同一图稿。[Finder 截图](macos-finder-icon.png) · [Dock 截图](macos-dock-icon.png)
+
+#### 发布模式性能
+
+| 日志规模 | 打开 | 随机定位、插入与撤销 P95 | 10 万次行定位 | 全文正则扫描 | 安全保存 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1.00 MiB，16,913 条记录 | 5.5 ms | 2.83 µs | 38.6 ms | 0.8 ms，265 处 | 8.5 ms |
+| 32.00 MiB，541,201 条记录 | 66.9 ms | 1.92 µs | 53.2 ms | 9.9 ms，8,457 处 | 79.5 ms |
+
+34,450,000 字节、53 万行的离屏视口样本在 240 次随机定位、输入和呈现中，中位耗时 0.239 ms，P95 为 0.318 ms。
 
 ### Linux 原生桌面验收
 

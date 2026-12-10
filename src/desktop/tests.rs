@@ -315,6 +315,22 @@ fn wrapping_and_cell_positions_share_grapheme_boundaries() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
+fn command_arrows_keep_the_modifiers_at_keypress() {
+    let mut d = Desktop::new();
+    d.type_text("第一行\n第二行\n末行");
+    d.ctx.input.shortcuts.push(Shortcut::command(Key::Up));
+    d.key(Key::Up);
+    assert_eq!(d.app.tabs[0].doc.selection().caret, 0);
+    d.ctx
+        .input
+        .shortcuts
+        .push(Shortcut::command(Key::Down).shift());
+    d.key(Key::Down);
+    assert_eq!(d.app.tabs[0].doc.selected_text(), "第一行\n第二行\n末行");
+}
+
+#[test]
 fn clipboard_indentation_and_pointer_work_in_a_small_window() {
     let mut d = Desktop::new();
     d.screen = Offscreen::new(560.0, 360.0, 1.0).unwrap();

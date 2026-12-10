@@ -25,3 +25,7 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --all-targets
       - run: cargo build --locked --release
+        if: runner.os != 'macOS'
+      - name: Build and verify the macOS app bundle
+        if: runner.os == 'macOS'
+        run: ./scripts/bundle-macos.sh

@@ -134,6 +134,9 @@ impl Editor {
                 Theme::light().with_accent(Color::hex(0x176e71)),
                 Theme::dark().with_accent(Color::hex(0x72c9c1)),
             );
+        let icon = cpui::Bitmap::from_png(include_bytes!("../../assets/joytext-window.png"))
+            .expect("the bundled JoyText window icon must be a valid PNG");
+        let options = options.icon(icon);
         let mut app = Self::new(prefs, dir, files, notice);
         app.restore_recovery();
         (app, options)
