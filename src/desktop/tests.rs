@@ -532,17 +532,19 @@ fn help_menu_and_markdown_mode_work_in_the_editor() {
     d.click("语法高亮");
     d.click("Markdown");
     assert_eq!(d.app.tabs[0].language(), &syntax::MARKDOWN);
-    d.type_text("# 标题\n```rust\nlet n = 42;\n```");
-    assert_eq!(
-        d.app.tabs[0].doc.text(),
-        "# 标题\n```rust\nlet n = 42;\n```"
-    );
+    let source = "# 标题\n```rust\nlet n = 42;\n```";
+    d.type_text(source);
+    let doc = &d.app.tabs[0].doc;
+    assert_eq!(doc.text(), doc.eol().normalize(source).as_ref());
 }
 
 #[test]
 fn keyboard_multicaret_applies_text_and_restores_all_carets_on_undo() {
     let mut d = Desktop::new();
-    d.type_text("中a\n中b\n中c");
+    let eol = d.app.tabs[0].doc.eol();
+    let original = eol.normalize("中a\n中b\n中c");
+    let edited = eol.normalize("中👩‍🚀a\n中👩‍🚀b\n中👩‍🚀c");
+    d.type_text(&original);
     d.app.tabs[0].doc.select(1, 1);
     d.frame();
     for _ in 0..2 {
@@ -551,12 +553,12 @@ fn keyboard_multicaret_applies_text_and_restores_all_carets_on_undo() {
     }
     assert_eq!(d.app.tabs[0].doc.selections().count(), 3);
     d.type_text("👩‍🚀");
-    assert_eq!(d.app.tabs[0].doc.text(), "中👩‍🚀a\n中👩‍🚀b\n中👩‍🚀c");
+    assert_eq!(d.app.tabs[0].doc.text(), edited.as_ref());
     d.key(Key::Backspace);
-    assert_eq!(d.app.tabs[0].doc.text(), "中a\n中b\n中c");
+    assert_eq!(d.app.tabs[0].doc.text(), original.as_ref());
     d.ctx.input.push_key(Key::Undo);
     d.shortcut("mod-z");
-    assert_eq!(d.app.tabs[0].doc.text(), "中👩‍🚀a\n中👩‍🚀b\n中👩‍🚀c");
+    assert_eq!(d.app.tabs[0].doc.text(), edited.as_ref());
     assert_eq!(d.app.tabs[0].doc.selections().count(), 3);
     d.key(Key::Escape);
     assert_eq!(d.app.tabs[0].doc.selections().count(), 1);

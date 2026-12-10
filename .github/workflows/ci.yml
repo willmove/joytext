@@ -39,7 +39,7 @@ jobs:
       - name: Package macOS ARM64
         if: runner.os == 'macOS' && github.ref == 'refs/heads/main'
         run: |
-          lipo -verify_arch arm64 target/macos/JoyText.app/Contents/MacOS/joytext
+          lipo target/macos/JoyText.app/Contents/MacOS/joytext -verify_arch arm64
           ditto -c -k --keepParent target/macos/JoyText.app JoyText-macos-arm64.zip
       - uses: actions/upload-artifact@v7
         if: github.ref == 'refs/heads/main'
