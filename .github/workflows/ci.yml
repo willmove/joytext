@@ -16,8 +16,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, platform: windows, arch: x64 }
-          - { os: windows-11-arm, platform: windows, arch: arm64 }
+          - { os: windows-latest, platform: windows, arch: x64, target: x86_64-pc-windows-msvc }
+          - { os: windows-latest, platform: windows, arch: x86, target: i686-pc-windows-msvc }
+          - { os: windows-11-arm, platform: windows, arch: arm64, target: aarch64-pc-windows-msvc }
           - { os: macos-latest, platform: macos, arch: arm64 }
           - { os: macos-15-intel, platform: macos, arch: x86_64 }
           - { os: ubuntu-22.04, platform: linux, arch: x86_64 }
@@ -28,6 +29,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: ${{ matrix.target }}
       - name: Install Linux build and desktop test dependencies
         if: runner.os == 'Linux'
         run: |
@@ -36,17 +38,17 @@ jobs:
             fonts-dejavu-core fonts-noto-cjk fonts-noto-color-emoji \
             libfontconfig-dev libxkbcommon-dev libx11-dev
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked --all-targets
+      - run: cargo clippy --locked --all-targets ${{ matrix.target && format('--target {0}', matrix.target) || '' }} -- -D warnings
+      - run: cargo test --locked --all-targets ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
       - name: Build and package Windows
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           JOYTEXT_PACKAGED: '1'
         run: |
-          cargo build --locked --release
+          cargo build --locked --release --target ${{ matrix.target }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Compress-Archive -Path target/release/joytext.exe,packaging/THIRD-PARTY-NOTICES.md -DestinationPath JoyText-windows-${{ matrix.arch }}.zip
+          Compress-Archive -Path target/${{ matrix.target }}/release/joytext.exe,packaging/THIRD-PARTY-NOTICES.md -DestinationPath JoyText-windows-${{ matrix.arch }}.zip
       - name: Build, verify and archive macOS
         if: runner.os == 'macOS'
         run: |
@@ -87,10 +89,115 @@ jobs:
             pacman -Syu --noconfirm --needed weston fontconfig ttf-dejavu libxkbcommon
             timeout -k 5s 45s ./scripts/smoke-linux.sh wayland ./JoyText-linux-x86_64.AppImage
           '
+  linux-cross:
+    name: linux ${{ matrix.arch }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: i686, target: i686-unknown-linux-gnu, gnu: i686-linux-gnu, deb: i386, image: 'debian:12-slim', platform: 'linux/386', appimage: true }
+          - { arch: armv7, target: armv7-unknown-linux-gnueabihf, gnu: arm-linux-gnueabihf, deb: armhf, image: 'debian:12-slim', platform: 'linux/arm/v7', emulator: arm, appimage: true }
+          - { arch: powerpc64le, target: powerpc64le-unknown-linux-gnu, gnu: powerpc64le-linux-gnu, deb: ppc64el, image: 'debian:12-slim', platform: 'linux/ppc64le', emulator: ppc64le }
+          - { arch: riscv64, target: riscv64gc-unknown-linux-gnu, gnu: riscv64-linux-gnu, deb: riscv64, image: 'debian:13-slim', platform: 'linux/riscv64', emulator: riscv64 }
+          - { arch: s390x, target: s390x-unknown-linux-gnu, gnu: s390x-linux-gnu, deb: s390x, image: 'debian:13-slim', platform: 'linux/s390x', emulator: s390x }
+    env:
+      PACKAGE_ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.target }}
+      GNU_TRIPLE: ${{ matrix.gnu }}
+      DEB_ARCH: ${{ matrix.deb }}
+      IMAGE: ${{ matrix.image }}
+      PLATFORM: ${{ matrix.platform }}
+      HAS_APPIMAGE: ${{ matrix.appimage || 'false' }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cross-compile and package in Debian
+        run: |
+          docker run --rm -v "$PWD:/joytext" -w /joytext \
+            -e TARGET -e GNU_TRIPLE -e DEB_ARCH -e DEBIAN_FRONTEND=noninteractive \
+            "$IMAGE" bash -eux -o pipefail -c '
+            dpkg --add-architecture "$DEB_ARCH"
+            apt-get -o APT::Update::Error-Mode=any update
+            apt-get install -y --no-install-recommends ca-certificates curl desktop-file-utils \
+              dpkg-dev jq gcc "gcc-$GNU_TRIPLE" "libc6-dev-$DEB_ARCH-cross" pkg-config \
+              "libfontconfig-dev:$DEB_ARCH" "libxkbcommon-dev:$DEB_ARCH" "libx11-dev:$DEB_ARCH"
+            curl --proto "=https" --tlsv1.2 -fsSL https://sh.rustup.rs | \
+              sh -s -- -y --profile minimal --target "$TARGET"
+            source "$HOME/.cargo/env"
+            target_key=${TARGET//-/_}
+            export "CARGO_TARGET_${target_key^^}_LINKER=$GNU_TRIPLE-gcc"
+            export "CC_$target_key=$GNU_TRIPLE-gcc"
+            export "AR_$target_key=$GNU_TRIPLE-ar"
+            multiarch=$(dpkg-architecture -a "$DEB_ARCH" -qDEB_HOST_MULTIARCH)
+            export PKG_CONFIG_ALLOW_CROSS=1
+            export "PKG_CONFIG_LIBDIR_$target_key=/usr/lib/$multiarch/pkgconfig:/usr/share/pkgconfig"
+            ./scripts/bundle-linux.sh . "$TARGET"
+          '
+      - uses: docker/setup-qemu-action@v4
+        if: matrix.emulator != ''
+        with:
+          platforms: ${{ matrix.emulator }}
+      - name: Install and smoke test on the target architecture
+        timeout-minutes: 8
+        run: |
+          docker run --rm --platform "$PLATFORM" -v "$PWD:/joytext:ro" -w /joytext \
+            -e PACKAGE_ARCH -e HAS_APPIMAGE -e DEBIAN_FRONTEND=noninteractive "$IMAGE" bash -euxc '
+            apt-get -o APT::Update::Error-Mode=any update
+            apt-get install -y --no-install-recommends xvfb xdotool fonts-dejavu-core \
+              "./JoyText-linux-$PACKAGE_ARCH.deb"
+            timeout -k 5s 45s ./scripts/smoke-linux.sh x11 /usr/bin/joytext
+            if [[ "$HAS_APPIMAGE" == true ]]; then
+              timeout -k 5s 45s ./scripts/smoke-linux.sh x11 "./JoyText-linux-$PACKAGE_ARCH.AppImage"
+            fi
+          '
+      - uses: actions/upload-artifact@v7
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: JoyText-linux-${{ matrix.arch }}
+          path: JoyText-linux-${{ matrix.arch }}.*
+          if-no-files-found: error
+          retention-days: 7
+
+  linux-musl:
+    name: alpine ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, arch: x86_64 }
+          - { os: ubuntu-24.04-arm, arch: aarch64 }
+    env:
+      PACKAGE_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and smoke test on Alpine Linux
+        run: |
+          docker run --rm -v "$PWD:/joytext" -w /joytext -e PACKAGE_ARCH alpine:3.23 sh -euxc '
+            apk add --no-cache bash build-base ca-certificates coreutils curl font-dejavu \
+              fontconfig-dev jq libxkbcommon-x11 libx11-dev libxcursor libxi libxrandr xdotool xvfb
+            curl --proto "=https" --tlsv1.2 -fsSL https://sh.rustup.rs -o /tmp/rustup-init.sh
+            sh /tmp/rustup-init.sh -y --profile minimal
+            . "$HOME/.cargo/env"
+            # The window backend loads shared desktop libraries at runtime.
+            export RUSTFLAGS="-C target-feature=-crt-static"
+            ./scripts/bundle-linux.sh . "$PACKAGE_ARCH-unknown-linux-musl"
+            scratch=$(mktemp -d)
+            tar -xzf "JoyText-linux-musl-$PACKAGE_ARCH.tar.gz" -C "$scratch"
+            timeout -k 5s 45s ./scripts/smoke-linux.sh x11 "$scratch/joytext"
+          '
+      - uses: actions/upload-artifact@v7
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: JoyText-linux-musl-${{ matrix.arch }}
+          path: JoyText-linux-musl-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
   release:
     name: Publish stable release
     if: github.event_name == 'push' && github.repository == 'willmove/joytext' && startsWith(github.ref, 'refs/tags/v')
-    needs: desktop
+    needs: [desktop, linux-cross, linux-musl]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -110,14 +217,18 @@ jobs:
             echo "Stable release tags must match the Cargo version, for example v$version." >&2
             exit 1
           fi
-          assets=(release/JoyText-windows-{x64,arm64}.zip
-                  release/JoyText-macos-{arm64,x86_64}.zip
-                  release/JoyText-linux-{x86_64,aarch64}.{AppImage,deb,tar.gz})
+          assets=(JoyText-windows-{x64,x86,arm64}.zip
+                  JoyText-macos-{arm64,x86_64}.zip
+                  JoyText-linux-{x86_64,aarch64,i686,armv7}.{AppImage,deb,tar.gz}
+                  JoyText-linux-{powerpc64le,riscv64,s390x}.{deb,tar.gz}
+                  JoyText-linux-musl-{x86_64,aarch64}.tar.gz)
           for asset in "${assets[@]}"; do
-            test -s "$asset"
+            test -s "release/$asset"
           done
           notes=(--generate-notes)
           if [[ -f "docs/releases/$GITHUB_REF_NAME.md" ]]; then
             notes=(--notes-file "docs/releases/$GITHUB_REF_NAME.md")
           fi
-          gh release create "$GITHUB_REF_NAME" --verify-tag --latest "${notes[@]}" "${assets[@]}"
+          (cd release && sha256sum "${assets[@]}" > SHA256SUMS.txt)
+          gh release create "$GITHUB_REF_NAME" --verify-tag --latest --title "JoyText $GITHUB_REF_NAME" \
+            "${notes[@]}" "${assets[@]/#/release/}" release/SHA256SUMS.txt

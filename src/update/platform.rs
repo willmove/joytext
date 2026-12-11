@@ -23,7 +23,15 @@ pub(super) enum Package {
 
 impl Package {
     pub(super) fn asset_name(self) -> String {
-        let arch = env::consts::ARCH;
+        let arch = match env::consts::ARCH {
+            #[cfg(target_os = "linux")]
+            "x86" => "i686",
+            #[cfg(target_os = "linux")]
+            "arm" => "armv7",
+            #[cfg(all(target_os = "linux", target_endian = "little"))]
+            "powerpc64" => "powerpc64le",
+            arch => arch,
+        };
         match self {
             #[cfg(windows)]
             Self::Windows => {
@@ -42,7 +50,14 @@ impl Package {
             #[cfg(target_os = "linux")]
             Self::AppImage { .. } => format!("JoyText-linux-{arch}.AppImage"),
             #[cfg(target_os = "linux")]
-            Self::LinuxArchive => format!("JoyText-linux-{arch}.tar.gz"),
+            Self::LinuxArchive => {
+                let target = if cfg!(target_env = "musl") {
+                    "linux-musl"
+                } else {
+                    "linux"
+                };
+                format!("JoyText-{target}-{arch}.tar.gz")
+            }
         }
     }
 
@@ -161,7 +176,7 @@ pub(super) fn detect(exe: &Path) -> Option<Installation> {
                     .starts_with(b"appimage_extracted_");
             (image, Package::AppImage { extracted })
         } else if exe.starts_with("/usr") || exe.starts_with("/bin") {
-            // Keep the Debian installation under the package manager.
+            // Keep system installations under the package manager.
             return None;
         } else {
             (exe.to_owned(), Package::LinuxArchive)
