@@ -40,6 +40,13 @@ case "$target" in
         ;;
 esac
 
+archive=JoyText-linux-$arch.tar.gz
+if [[ $target == *-linux-musl ]]; then
+    archive=JoyText-linux-musl-$arch.tar.gz
+    # musl builds also load shared desktop libraries at runtime.
+    export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=-crt-static"
+fi
+
 output=$(realpath -m -- "${1:-target/linux}")
 cd "$(dirname "$0")/.."
 metadata=$(cargo metadata --locked --no-deps --format-version 1)
@@ -51,12 +58,9 @@ mkdir -p "$output"
 stage=$(mktemp -d)
 trap 'rm -r -- "$stage"' EXIT
 
-archive=JoyText-linux-$arch.tar.gz
-if [[ $target == *-linux-musl ]]; then
-    archive=JoyText-linux-musl-$arch.tar.gz
-fi
+install -m755 "$binary" "$stage/joytext"
 install -m644 packaging/THIRD-PARTY-NOTICES.md "$stage/THIRD-PARTY-NOTICES.md"
-tar -czf "$output/$archive" -C "$(dirname "$binary")" joytext -C "$stage" THIRD-PARTY-NOTICES.md
+tar -czf "$output/$archive" -C "$stage" joytext THIRD-PARTY-NOTICES.md
 if [[ -z $deb_arch ]]; then
     exit 0
 fi

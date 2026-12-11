@@ -179,8 +179,6 @@ jobs:
             curl --proto "=https" --tlsv1.2 -fsSL https://sh.rustup.rs -o /tmp/rustup-init.sh
             sh /tmp/rustup-init.sh -y --profile minimal
             . "$HOME/.cargo/env"
-            # The window backend loads shared desktop libraries at runtime.
-            export RUSTFLAGS="-C target-feature=-crt-static"
             ./scripts/bundle-linux.sh . "$PACKAGE_ARCH-unknown-linux-musl"
             scratch=$(mktemp -d)
             tar -xzf "JoyText-linux-musl-$PACKAGE_ARCH.tar.gz" -C "$scratch"
