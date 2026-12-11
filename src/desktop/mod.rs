@@ -114,6 +114,7 @@ pub struct Editor {
     prompt: Option<u64>,
     discarded: Vec<(u64, u64)>,
     help: Option<Command>,
+    markdown_topic: help::MarkdownTopic,
     syntax_query: String,
     focus_syntax: bool,
 }
@@ -207,6 +208,7 @@ impl Editor {
             prompt: None,
             discarded: vec![],
             help: None,
+            markdown_topic: help::MarkdownTopic::default(),
             syntax_query: String::new(),
             focus_syntax: false,
         };

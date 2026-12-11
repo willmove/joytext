@@ -1,7 +1,7 @@
 use super::*;
 use cpui::{
     App, Context, FrameOutput, Key, Locale, Offscreen, Shortcut, Window,
-    accesskit::{Action as AccessAction, ActionRequest, TreeId},
+    accesskit::{Action as AccessAction, ActionRequest, Role, TreeId},
 };
 use std::time::{Duration, Instant};
 
@@ -523,6 +523,13 @@ fn viewport_latency() {
 #[test]
 fn help_menu_and_markdown_mode_work_in_the_editor() {
     let mut d = Desktop::new();
+    assert!(
+        d.ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .all(|(_, node)| node.value() != Some("JoyText"))
+    );
     d.shortcut("f1");
     d.frame();
     assert_eq!(d.app.help, Some(Command::Help));
@@ -531,10 +538,30 @@ fn help_menu_and_markdown_mode_work_in_the_editor() {
     d.click("帮助");
     d.click("Markdown 语法速查");
     assert_eq!(d.app.help, Some(Command::MarkdownHelp));
+    for (topic, example) in [
+        (M::MdWriting, M::MdHeadingExample),
+        (M::MdLists, M::MdBulletExample),
+        (M::MdLinks, M::MdReferenceExample),
+        (M::MdCode, M::MdTableExample),
+    ] {
+        d.click(d.app.locale.text(topic));
+        assert!(
+            d.ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.value() == Some(d.app.locale.text(example)))
+        );
+    }
     d.click("确定");
     d.click("帮助");
     d.click("关于 JoyText");
     assert_eq!(d.app.help, Some(Command::About));
+    assert!(d.ctx.accessibility().nodes.iter().any(|(_, node)| {
+        node.role() == Role::Link
+            && node.label() == Some("https://github.com/willmove/joytext")
+            && node.supports_action(AccessAction::Click)
+    }));
     d.click("确定");
     d.click("格式");
     d.click("语法高亮");

@@ -22,8 +22,6 @@ impl Editor {
             .gap(8)
             .items_center()
             .children(|ui| {
-                let accent = ui.theme().accent;
-                ui.text("JoyText").font_semibold().text_color(accent);
                 ui.key(locale, |ui| {
                     ui.menu_bar().children(|ui| {
                         ui.menu(t(M::File)).children(|ui| {

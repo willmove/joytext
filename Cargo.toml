@@ -11,6 +11,7 @@ blake3 = { version = "1", features = ["pure"] }
 cpui = "=0.2.0"
 dirs = "6"
 encoding_rs = "0.8"
+open = { version = "5.4.4", features = ["shellexecute-on-windows"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
 ropey = { version = "1.6", default-features = false, features = ["cr_lines", "simd"] }
