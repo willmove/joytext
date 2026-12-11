@@ -29,7 +29,7 @@ cd "$(dirname "$0")/.."
 metadata=$(cargo metadata --locked --no-deps --format-version 1)
 target_dir=$(jq -er '.target_directory' <<< "$metadata")
 version=$(jq -er '.packages[] | select(.name == "joytext") | .version' <<< "$metadata")
-cargo build --locked --release
+JOYTEXT_PACKAGED=1 cargo build --locked --release
 binary="$target_dir/release/joytext"
 mkdir -p "$output"
 stage=$(mktemp -d)

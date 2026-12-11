@@ -1,5 +1,10 @@
 name: Desktop checks
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -35,6 +40,9 @@ jobs:
       - run: cargo test --locked --all-targets
       - name: Build and package Windows
         if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          JOYTEXT_PACKAGED: '1'
         run: |
           cargo build --locked --release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -52,7 +60,7 @@ jobs:
         if: runner.os == 'Linux'
         run: ./scripts/smoke-linux.sh wayland "./JoyText-linux-${{ matrix.arch }}.AppImage"
       - uses: actions/upload-artifact@v7
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         with:
           name: JoyText-${{ matrix.platform }}-${{ matrix.arch }}
           path: JoyText-${{ matrix.platform }}-${{ matrix.arch }}.*
@@ -79,3 +87,37 @@ jobs:
             pacman -Syu --noconfirm --needed weston fontconfig ttf-dejavu libxkbcommon
             timeout -k 5s 45s ./scripts/smoke-linux.sh wayland ./JoyText-linux-x86_64.AppImage
           '
+  release:
+    name: Publish stable release
+    if: github.event_name == 'push' && github.repository == 'willmove/joytext' && startsWith(github.ref, 'refs/tags/v')
+    needs: desktop
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: JoyText-*
+          path: release
+          merge-multiple: true
+      - name: Verify and publish all platform packages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Stable release tags must match the Cargo version, for example v$version." >&2
+            exit 1
+          fi
+          assets=(release/JoyText-windows-{x64,arm64}.zip
+                  release/JoyText-macos-{arm64,x86_64}.zip
+                  release/JoyText-linux-{x86_64,aarch64}.{AppImage,deb,tar.gz})
+          for asset in "${assets[@]}"; do
+            test -s "$asset"
+          done
+          notes=(--generate-notes)
+          if [[ -f "docs/releases/$GITHUB_REF_NAME.md" ]]; then
+            notes=(--notes-file "docs/releases/$GITHUB_REF_NAME.md")
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --latest "${notes[@]}" "${assets[@]}"

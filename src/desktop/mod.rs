@@ -9,6 +9,7 @@ mod recovery;
 mod settings;
 #[cfg(test)]
 mod tests;
+mod updater;
 mod view;
 mod worker;
 
@@ -25,9 +26,11 @@ use recovery::{Draft, Recovery, Restored};
 use settings::Settings;
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -65,6 +68,7 @@ impl Tab {
 enum Target {
     Tab(u64),
     Window,
+    Update,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -117,6 +121,8 @@ pub struct Editor {
     markdown_topic: help::MarkdownTopic,
     syntax_query: String,
     focus_syntax: bool,
+    updater: updater::Updater,
+    restart: Rc<Cell<Option<std::process::Command>>>,
 }
 
 impl Editor {
@@ -169,8 +175,17 @@ impl Editor {
         let options = options.app_id("io.github.willmove.joytext");
         let options = options.icon(icon);
         let mut app = Self::new(prefs, dir, files, notice);
+        #[cfg(windows)]
+        let update_error = crate::update::cleanup();
+        #[cfg(not(windows))]
+        let update_error = None;
+        app.updater =
+            updater::Updater::startup(crate::update::Installation::detect(), update_error);
         app.restore_recovery();
         (app, options)
+    }
+    pub fn restart_handle(&self) -> Rc<Cell<Option<std::process::Command>>> {
+        Rc::clone(&self.restart)
     }
     fn new(
         prefs: Settings,
@@ -211,6 +226,8 @@ impl Editor {
             markdown_topic: help::MarkdownTopic::default(),
             syntax_query: String::new(),
             focus_syntax: false,
+            updater: updater::Updater::default(),
+            restart: Rc::default(),
         };
         app.blank();
         app
@@ -659,19 +676,25 @@ impl Editor {
         }
         if match target {
             Target::Window => !self.saving.is_empty(),
+            Target::Update => !self.saving.is_empty() || !self.opening.is_empty(),
             Target::Tab(id) => self.saving.contains_key(&id),
         } {
             return;
         }
         let needs_save = self.tabs.iter().find(|t| {
-            (target == Target::Window || target == Target::Tab(t.id))
-                && t.doc.dirty()
+            (match target {
+                Target::Tab(id) => id == t.id,
+                Target::Window | Target::Update => true,
+            }) && t.doc.dirty()
                 && !self.discarded.contains(&(t.id, t.doc.revision()))
         });
         let Some(tab) = needs_save else {
             self.cancel_close();
             match target {
-                Target::Window => {
+                Target::Window | Target::Update => {
+                    if target == Target::Update && !self.install_update(ui) {
+                        return;
+                    }
                     if let Some(mut recovery) = self.recovery.take() {
                         let waker = ui.waker();
                         for tab in &mut self.tabs {
@@ -882,6 +905,7 @@ impl Editor {
                 self.help = Some(cmd);
                 ui.open_dialog("help");
             }
+            CheckUpdates => self.show_updates(ui),
             CaretAbove | CaretBelow => {
                 let language = tab.language();
                 tab.view.add_caret(

@@ -461,6 +461,12 @@ impl Editor {
                     .w_fill()
                     .truncate()
                     .tooltip(message);
+                if self.updater.pending()
+                    && self.closing.is_none()
+                    && ui.button(t(M::UpdateAvailable)).clicked()
+                {
+                    ui.open_dialog("updates");
+                }
                 if count > 1 {
                     ui.text(locale.format(M::CursorCount, &[&count])).text_sm();
                 }
@@ -488,6 +494,7 @@ fn syntax_name(language: &syntax::Language, locale: InterfaceLanguage) -> &'stat
 
 impl App for Editor {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.updater.poll(ui);
         let completed: Vec<_> = self
             .worker
             .iter()
@@ -542,6 +549,7 @@ impl App for Editor {
         }
         self.syntax_picker(ui);
         self.help_dialog(ui);
+        self.update_dialog(ui);
         self.close_flow(ui);
         self.sync_recovery(ui);
         let t = &self.tabs[self.active];
@@ -557,6 +565,9 @@ impl App for Editor {
         ));
     }
     fn close_requested(&mut self, _: Window) -> bool {
+        if self.closing == Some(Target::Update) {
+            return false;
+        }
         if self.tabs.iter().any(|t| t.doc.dirty())
             || !self.saving.is_empty()
             || self.save_dialog.is_some()

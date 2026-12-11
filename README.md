@@ -6,7 +6,7 @@ JoyText 是使用 Rust 与 CPUI 构建的原生桌面文本编辑器。它使用
 
 ![Windows 上打开 Cargo.toml 的 JoyText 窗口](docs/windows-desktop.png)
 
-## 下载 v0.1.0
+## 下载正式版
 
 | 平台 | 下载与运行 |
 | --- | --- |
@@ -14,7 +14,21 @@ JoyText 是使用 Rust 与 CPUI 构建的原生桌面文本编辑器。它使用
 | macOS Apple Silicon | 解压 `JoyText-macos-arm64.zip`，打开 `JoyText.app`。应用包采用 ad hoc 签名。 |
 | Linux x86_64 | 解压 `JoyText-linux-x86_64.tar.gz`，在图形会话运行 `./joytext`。 |
 
-[GitHub Release 下载](https://github.com/willmove/joytext/releases/tag/v0.1.0) · [中英文发布说明 / Release Notes](docs/releases/v0.1.0.md)
+[下载最新正式版](https://github.com/willmove/joytext/releases/latest) · [v0.1.0 发布说明 / Release Notes](docs/releases/v0.1.0.md)
+
+## 应用内更新
+
+带更新功能的构建会在启动后后台检查 [GitHub 正式版](https://github.com/willmove/joytext/releases/latest)。也可以打开“帮助 → 检查更新”。发现新版后，在应用内下载并验证更新，再选择“安装并重启”。重启前可以保存、放弃或取消未保存的修改。重启后 JoyText 会重新打开原先打开的磁盘文件。
+
+| 发布包 | 应用内更新 |
+| --- | --- |
+| Windows ZIP（x64、ARM64） | 支持，解压到当前用户可写的目录。 |
+| macOS `.app`（Apple Silicon、Intel） | 支持，在当前用户可写且支持应用包交换的卷上运行，例如 APFS 上的 `~/Applications`。 |
+| Linux AppImage 或 `.tar.gz`（x86_64、ARM64） | 支持，放在当前用户可写的目录运行。 |
+| Debian `.deb` | 下载新版 `.deb` 后通过软件包管理器安装。 |
+
+已安装的 v0.1.0 需要先手动安装首个带更新功能的正式版。发布新版时，将 `Cargo.toml` 和 `Cargo.lock` 的版本同步后推送匹配的 `vX.Y.Z` 标签。构建、测试和打包全部通过后，GitHub Actions 会将对应架构的产物发布为正式版。
+直接用 `cargo run` 启动的开发构建在更新对话框中提供下载入口。
 
 ## 从 main 下载最新构建
 

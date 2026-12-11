@@ -14,6 +14,7 @@ cpui::actions! {
         ZoomOut = "view.zoom-out", ZoomReset = "view.zoom-reset",
         CaretAbove = "edit.caret-above", CaretBelow = "edit.caret-below",
         Help = "help.guide", MarkdownHelp = "help.markdown", About = "help.about",
+        CheckUpdates = "help.check-updates",
     }
 }
 
@@ -61,6 +62,7 @@ pub const VIEW: &[Item] = &[
 pub const HELP: &[Item] = &[
     (Help, M::Guide, "f1"),
     (MarkdownHelp, M::MarkdownGuide, ""),
+    (CheckUpdates, M::CheckUpdates, ""),
     (About, M::About, ""),
 ];
 pub fn keymap() -> Keymap {

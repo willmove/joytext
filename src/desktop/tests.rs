@@ -342,6 +342,21 @@ fn command_arrows_keep_the_modifiers_at_keypress() {
 }
 
 #[test]
+fn update_restart_can_be_cancelled_with_dirty_tabs() {
+    let mut desktop = Desktop::new();
+    desktop.type_text("未保存的修改");
+    desktop.app.closing = Some(Target::Update);
+    desktop.frame();
+    desktop.frame();
+    assert_eq!(desktop.app.prompt, Some(desktop.app.tabs[0].id));
+    desktop.click("取消");
+    assert!(desktop.app.closing.is_none());
+    assert!(desktop.app.restart.take().is_none());
+    assert!(desktop.app.tabs[0].doc.dirty());
+    assert_eq!(desktop.app.tabs[0].doc.text(), "未保存的修改");
+}
+
+#[test]
 fn clipboard_indentation_and_pointer_work_in_a_small_window() {
     let mut d = Desktop::new();
     d.screen = Offscreen::new(560.0, 360.0, 1.0).unwrap();

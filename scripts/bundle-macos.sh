@@ -11,7 +11,7 @@ metadata=$(cargo metadata --locked --no-deps --format-version 1)
 target_dir=$(plutil -extract target_directory raw -o - - <<< "$metadata")
 version=$(plutil -extract packages.0.version raw -o - - <<< "$metadata")
 host_target=$(rustc -vV | sed -n 's/^host: //p')
-cargo build --locked --release --target "$host_target"
+JOYTEXT_PACKAGED=1 cargo build --locked --release --target "$host_target"
 
 output_dir="$target_dir/macos"
 mkdir -p "$output_dir"
