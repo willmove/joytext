@@ -140,14 +140,27 @@ jobs:
       - name: Install and smoke test on the target architecture
         timeout-minutes: 8
         run: |
-          docker run --rm --platform "$PLATFORM" -v "$PWD:/joytext:ro" -w /joytext \
+          emulator_args=()
+          if [[ "$PACKAGE_ARCH" == armv7 ]]; then
+            # The ARM binfmt mask rejects the AppImage marker in the ELF header.
+            emulator_container=$(docker create tonistiigi/binfmt:latest)
+            docker cp "$emulator_container:/usr/bin/qemu-arm" "$RUNNER_TEMP/qemu-arm"
+            docker rm -v "$emulator_container"
+            emulator_args=(-v "$RUNNER_TEMP/qemu-arm:/usr/local/bin/qemu-arm:ro")
+          fi
+          docker run --rm --platform "$PLATFORM" "${emulator_args[@]}" -v "$PWD:/joytext:ro" -w /joytext \
             -e PACKAGE_ARCH -e HAS_APPIMAGE -e DEBIAN_FRONTEND=noninteractive "$IMAGE" bash -euxc '
             apt-get -o APT::Update::Error-Mode=any update
             apt-get install -y --no-install-recommends xvfb xdotool fonts-dejavu-core \
               "./JoyText-linux-$PACKAGE_ARCH.deb"
             timeout -k 5s 45s ./scripts/smoke-linux.sh x11 /usr/bin/joytext
             if [[ "$HAS_APPIMAGE" == true ]]; then
-              timeout -k 5s 45s ./scripts/smoke-linux.sh x11 "./JoyText-linux-$PACKAGE_ARCH.AppImage"
+              launcher=()
+              if [[ "$PACKAGE_ARCH" == armv7 ]]; then
+                launcher=(/usr/local/bin/qemu-arm)
+              fi
+              timeout -k 5s 45s ./scripts/smoke-linux.sh x11 \
+                "./JoyText-linux-$PACKAGE_ARCH.AppImage" "${launcher[@]}"
             fi
           '
       - uses: actions/upload-artifact@v7
