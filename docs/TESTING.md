@@ -8,7 +8,11 @@
 4. `cargo build --locked --release` 验证可分发的本机二进制。记录体积与平台。
 5. 发布模式下生成确定性多语言大文件，分别记录打开、随机编辑、行定位和全文检索的数据规模与耗时。
 
-GitHub Actions 对 Windows x64 / ARM64、macOS Apple Silicon / Intel 和 Linux x86_64 / ARM64 执行构建与回归。Linux 以 Ubuntu 22.04 为构建基线，运行打包后的 AppImage（Ubuntu 和 Arch Linux 的 Weston Wayland）和已安装的 `.deb`（Debian 12 的 Xvfb X11）。冒烟测试从独立目录传入含空格的相对路径，等待文件标题出现在窗口中。Arch Linux 的验证覆盖发行版兼容性，Omarchy 原生 Hyprland 会话需要桌面验收。[CI 工作流](../.github/workflows/ci.yml)
+GitHub Actions 对 Windows x64 / x86 / ARM64、macOS Apple Silicon / Intel 和 Ubuntu x86_64 / ARM64 执行构建与回归。Ubuntu 22.04 构建的 Linux 包在 Ubuntu 和 Arch Linux 的 Weston Wayland 中测试 AppImage，在 Debian 12 的 Xvfb X11 中测试已安装的 `.deb`。
+
+Linux i686、ARMv7、PowerPC64LE、RISC-V 64 和 s390x 在 Debian 中交叉构建，并在目标架构的 X11 会话中安装和启动 `.deb`。i686 在 x86_64 runner 上运行，其他四种架构使用 QEMU。i686 和 ARMv7 也运行 AppImage。Alpine Linux 3.23 的 x86_64 和 ARM64 构建解压 `linux-musl` 归档后执行 X11 冒烟测试。
+
+Linux 冒烟测试从独立目录打开一个文件名含空格的相对路径，并在窗口标题中核对文件名。Wayland 用例还检查窗口是否已提交绘制缓冲区。[CI 工作流](../.github/workflows/ci.yml)
 
 在 Linux 上复现打包与启动检查：
 
@@ -17,7 +21,7 @@ GitHub Actions 对 Windows x64 / ARM64、macOS Apple Silicon / Intel 和 Linux x
 ./scripts/smoke-linux.sh wayland "target/linux/JoyText-linux-$(uname -m).AppImage"
 ```
 
-打包使用 `curl`、`jq`、`desktop-file-utils` 和 `dpkg-dev`。Wayland 检查使用 Weston。可从 CI 工作流查看 Ubuntu 原生构建和 Debian / Arch Linux 检查使用的依赖。
+glibc 包构建使用 `curl`、`file`、`jq`、`desktop-file-utils` 和 `dpkg-dev`。Wayland 检查使用 Weston。各架构的构建基线和测试依赖记录在 CI 工作流中。[CI 工作流](../.github/workflows/ci.yml)
 
 ## 风险用例
 
