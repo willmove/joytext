@@ -8,13 +8,14 @@ JoyText 是使用 Rust 与 CPUI 构建的原生桌面文本编辑器。它使用
 
 ## 下载正式版
 
-| 平台 | 下载与运行 |
-| --- | --- |
-| Windows x64 | 解压 `JoyText-windows-x64.zip`，运行 `joytext.exe`。 |
-| macOS Apple Silicon | 解压 `JoyText-macos-arm64.zip`，打开 `JoyText.app`。应用包采用 ad hoc 签名。 |
-| Linux x86_64 | 解压 `JoyText-linux-x86_64.tar.gz`，在图形会话运行 `./joytext`。 |
+| 系统 | 文件名中的架构 | 下载与运行 |
+| --- | --- | --- |
+| Windows 10 或更新版本 | `x64`、`x86`（32 位）、`arm64` | 解压 `JoyText-windows-<架构>.zip`，运行 `joytext.exe`。 |
+| macOS 13 或更新版本 | `arm64`（Apple Silicon）、`x86_64`（Intel） | 解压 `JoyText-macos-<架构>.zip`，打开采用 ad hoc 签名的 `JoyText.app`。 |
+| Linux（glibc） | `x86_64`、`aarch64`、`i686`、`armv7`、`powerpc64le`、`riscv64`、`s390x` | 下载 `.deb` 或解压 `.tar.gz` 后运行 `./joytext`。前四种架构也提供 AppImage。 |
+| Alpine Linux 3.23（musl） | `x86_64`、`aarch64` | 解压 `JoyText-linux-musl-<架构>.tar.gz`，在图形会话运行 `./joytext`。 |
 
-[下载最新正式版](https://github.com/willmove/joytext/releases/latest) · [v0.1.0 发布说明 / Release Notes](docs/releases/v0.1.0.md)
+[下载最新正式版及 SHA-256 校验清单](https://github.com/willmove/joytext/releases/latest) · [v0.2.0 发布说明 / Release Notes](docs/releases/v0.2.0.md)
 
 ## 应用内更新
 
@@ -22,37 +23,31 @@ JoyText 是使用 Rust 与 CPUI 构建的原生桌面文本编辑器。它使用
 
 | 发布包 | 应用内更新 |
 | --- | --- |
-| Windows ZIP（x64、ARM64） | 支持，解压到当前用户可写的目录。 |
+| Windows ZIP | 支持，解压到当前用户可写的目录。 |
 | macOS `.app`（Apple Silicon、Intel） | 支持，在当前用户可写且支持应用包交换的卷上运行，例如 APFS 上的 `~/Applications`。 |
-| Linux AppImage 或 `.tar.gz`（x86_64、ARM64） | 支持，放在当前用户可写的目录运行。 |
+| Linux AppImage 或 `.tar.gz` | 支持，放在当前用户可写的目录运行。 |
 | Debian `.deb` | 下载新版 `.deb` 后通过软件包管理器安装。 |
 
-已安装的 v0.1.0 需要先手动安装首个带更新功能的正式版。发布新版时，将 `Cargo.toml` 和 `Cargo.lock` 的版本同步后推送匹配的 `vX.Y.Z` 标签。构建、测试和打包全部通过后，GitHub Actions 会将对应架构的产物发布为正式版。
+v0.1.0 用户需要手动下载并安装 v0.2.0。发布新版时，将 `Cargo.toml` 和 `Cargo.lock` 的版本同步后推送匹配的 `vX.Y.Z` 标签。构建、测试和打包全部通过后，GitHub Actions 会将对应架构的产物发布为正式版。
 直接用 `cargo run` 启动的开发构建在更新对话框中提供下载入口。
 
 ## 从 main 下载最新构建
 
 打开最近一次成功的 Desktop checks，从页面底部的 Artifacts 下载对应架构，解开外层 ZIP。GitHub 登录后可下载最近 7 天的构建。[GitHub Actions 构建](https://github.com/willmove/joytext/actions/workflows/ci.yml?query=branch%3Amain)
 
-| 平台 | 架构 | 产物 |
-| --- | --- | --- |
-| Windows | x64、ARM64 | ZIP 内含 `joytext.exe` |
-| macOS | Apple Silicon、Intel | ZIP 内含临时签名的 `JoyText.app` |
-| Linux | x86_64、ARM64（aarch64） | AppImage、Debian 安装包 `.deb`、二进制压缩包 `.tar.gz` |
-
 ### Linux 安装
 
-Ubuntu 22.04 或更新版本、Debian 12 或更新版本可用 `sudo apt install ./JoyText-linux-x86_64.deb` 安装，以便在应用菜单中启动。ARM64 使用 `JoyText-linux-aarch64.deb`。
+Debian 及兼容发行版可用 `sudo apt install ./JoyText-linux-x86_64.deb` 安装，以便在应用菜单中启动。按上表替换文件名中的架构。32 位 ARM 适用于 ARMv7 硬浮点系统（如 Debian `armhf`）。`powerpc64le` 对应 Debian `ppc64el`，`i686` 对应 Debian `i386`。
 
-Omarchy / Arch Linux 等带图形会话的发行版可使用 AppImage。用 `uname -m` 查看架构，在下载目录运行：
+Omarchy / Arch Linux 等带图形会话的发行版可使用对应架构的 AppImage。例如，下载 x86_64 包后运行以下命令。
 
 ```sh
-image="JoyText-linux-$(uname -m).AppImage"
+image="JoyText-linux-x86_64.AppImage"
 chmod +x "$image"
 "./$image"
 ```
 
-FUSE 无法挂载时，可运行 `"./$image" --appimage-extract-and-run`。AppImage 和二进制压缩包使用系统的 glibc（2.35 或更新）、Fontconfig、libxkbcommon 和桌面显示库。Omarchy 的 Hyprland 会话已通过 AppImage 启动、文件打开和保存、Wayland 文本剪贴板及 Fcitx 中文拼音测试。各平台的原生桌面功能和已知限制记录在平台验收中。[AppImage 运行说明](https://docs.appimage.org/user-guide/run-appimages.html) · [Omarchy 桌面验收](docs/TESTING.md#omarchy-hyprland-appimage-验收)
+FUSE 无法挂载时，可运行 `"./$image" --appimage-extract-and-run`。glibc 构建的系统基线为 x86_64 和 aarch64 的 Ubuntu 22.04、i686、armv7 和 powerpc64le 的 Debian 12，以及 riscv64 和 s390x 的 Debian 13。便携包需要系统的 Fontconfig、libxkbcommon 和所用图形会话的显示库。Alpine 使用 `linux-musl` 压缩包，CI 覆盖 Alpine 3.23 的 X11 启动。[AppImage 运行说明](https://docs.appimage.org/user-guide/run-appimages.html) · [Omarchy 桌面验收](docs/TESTING.md#omarchy-hyprland-appimage-验收)
 
 ## 从源码运行
 

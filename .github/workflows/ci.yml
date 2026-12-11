@@ -119,7 +119,7 @@ jobs:
             dpkg --add-architecture "$DEB_ARCH"
             apt-get -o APT::Update::Error-Mode=any update
             apt-get install -y --no-install-recommends ca-certificates curl desktop-file-utils \
-              dpkg-dev jq gcc "gcc-$GNU_TRIPLE" "libc6-dev-$DEB_ARCH-cross" pkg-config \
+              dpkg-dev jq gcc libc6-dev "gcc-$GNU_TRIPLE" "libc6-dev-$DEB_ARCH-cross" pkg-config \
               "libfontconfig-dev:$DEB_ARCH" "libxkbcommon-dev:$DEB_ARCH" "libx11-dev:$DEB_ARCH"
             curl --proto "=https" --tlsv1.2 -fsSL https://sh.rustup.rs | \
               sh -s -- -y --profile minimal --target "$TARGET"
