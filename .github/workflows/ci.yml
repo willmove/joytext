@@ -208,6 +208,9 @@ jobs:
           pattern: JoyText-*
           path: release
           merge-multiple: true
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Package third-party notices
+        run: python3 scripts/bundle-notices.py release/JoyText-third-party-notices.zip
       - name: Verify and publish all platform packages
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -221,7 +224,8 @@ jobs:
                   JoyText-macos-{arm64,x86_64}.zip
                   JoyText-linux-{x86_64,aarch64,i686,armv7}.{AppImage,deb,tar.gz}
                   JoyText-linux-{powerpc64le,riscv64,s390x}.{deb,tar.gz}
-                  JoyText-linux-musl-{x86_64,aarch64}.tar.gz)
+                  JoyText-linux-musl-{x86_64,aarch64}.tar.gz
+                  JoyText-third-party-notices.zip)
           for asset in "${assets[@]}"; do
             test -s "release/$asset"
           done

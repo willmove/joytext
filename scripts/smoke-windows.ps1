@@ -39,7 +39,8 @@ public static class JoyTextPicker {
 }
 '@
 $exe = (Resolve-Path -LiteralPath $Binary).Path
-$scratch = [IO.Directory]::CreateTempSubdirectory('joytext-smoke-').FullName
+$scratchDirectory = [IO.Directory]::CreateTempSubdirectory('joytext-smoke-')
+$scratch = $scratchDirectory.FullName
 $profileDir = Join-Path $scratch 'config'
 $sample = Join-Path $scratch 'sample.txt'
 $null = New-Item -ItemType Directory -Path $profileDir
@@ -110,10 +111,5 @@ try {
         if (!$editor.HasExited) { $editor.Kill(); $editor.WaitForExit() }
         $editor.Dispose()
     }
-    [IO.File]::Delete($sample)
-    if ([IO.Directory]::Exists($profileDir)) {
-        [IO.File]::Delete((Join-Path $profileDir 'settings.json'))
-        [IO.Directory]::Delete($profileDir)
-    }
-    [IO.Directory]::Delete($scratch)
+    $scratchDirectory.Delete($true)
 }
