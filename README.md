@@ -12,7 +12,7 @@ JoyText 是使用 Rust 与 CPUI 构建的原生桌面文本编辑器。它使用
 | --- | --- | --- |
 | Windows 10 或更新版本 | `x64`、`x86`（32 位）、`arm64` | 解压 `JoyText-windows-<架构>.zip`，运行 `joytext.exe`。 |
 | macOS 13 或更新版本 | `arm64`（Apple Silicon）、`x86_64`（Intel） | 解压 `JoyText-macos-<架构>.zip`，打开采用 ad hoc 签名的 `JoyText.app`。 |
-| Linux（glibc） | `x86_64`、`aarch64`、`i686`、`armv7`、`powerpc64le`、`riscv64`、`s390x` | 下载 `.deb` 或解压 `.tar.gz` 后运行 `./joytext`。前四种架构也提供 AppImage。 |
+| Linux（glibc） | `x86_64`、`aarch64`、`i686`、`armv7`、`powerpc64le`、`riscv64`、`s390x` | 下载 `.deb` 或解压 `.tar.gz` 后运行 `./joytext`。前三种架构也提供 AppImage。 |
 | Alpine Linux 3.23（musl） | `x86_64`、`aarch64` | 解压 `JoyText-linux-musl-<架构>.tar.gz`，在图形会话运行 `./joytext`。 |
 
 [下载最新正式版及 SHA-256 校验清单](https://github.com/willmove/joytext/releases/latest) · [v0.2.0 发布说明 / Release Notes](docs/releases/v0.2.0.md)

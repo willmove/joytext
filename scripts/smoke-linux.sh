@@ -3,7 +3,6 @@ set -euo pipefail
 
 backend=${1:?Pass a backend: x11 or wayland}
 app=$(realpath -- "${2:?Pass the executable or AppImage}")
-shift 2
 scratch=$(mktemp -d)
 cleanup() {
     local result=$?
@@ -64,7 +63,7 @@ case "$backend" in
 esac
 
 # Run from a separate directory and pass a relative filename with spaces through AppRun.
-"$@" "$app" 'joytext smoke.go' > joytext.log 2>&1 &
+"$app" 'joytext smoke.go' > joytext.log 2>&1 &
 app_pid=$!
 for ((attempt = 0; attempt < 150; attempt++)); do
     kill -0 "$app_pid"

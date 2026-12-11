@@ -10,7 +10,7 @@
 
 GitHub Actions 对 Windows x64 / x86 / ARM64、macOS Apple Silicon / Intel 和 Ubuntu x86_64 / ARM64 执行构建与回归。Ubuntu 22.04 构建的 Linux 包在 Ubuntu 和 Arch Linux 的 Weston Wayland 中测试 AppImage，在 Debian 12 的 Xvfb X11 中测试已安装的 `.deb`。
 
-Linux i686、ARMv7、PowerPC64LE、RISC-V 64 和 s390x 在 Debian 中交叉构建，并在目标架构的 X11 会话中安装和启动 `.deb`。i686 在 x86_64 runner 上运行，其他四种架构使用 QEMU。i686 和 ARMv7 也运行 AppImage。Alpine Linux 3.23 的 x86_64 和 ARM64 构建解压 `linux-musl` 归档后执行 X11 冒烟测试。
+Linux i686、ARMv7、PowerPC64LE、RISC-V 64 和 s390x 在 Debian 中交叉构建，并在目标架构的 X11 会话中安装和启动 `.deb`。i686 在 x86_64 runner 上运行，其他四种架构使用 QEMU。i686 也运行 AppImage。Alpine Linux 3.23 的 x86_64 和 ARM64 构建解压 `linux-musl` 归档后执行 X11 冒烟测试。
 
 Linux 冒烟测试从独立目录打开一个文件名含空格的相对路径，并在窗口标题中核对文件名。Wayland 用例还检查窗口是否已提交绘制缓冲区。[CI 工作流](../.github/workflows/ci.yml)
 

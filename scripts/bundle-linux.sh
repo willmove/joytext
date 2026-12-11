@@ -25,11 +25,7 @@ case "$target" in
         appimage_arch=i686
         runtime_hash=e72ea0b140a0a16e680713238a6f30aad278b62c4ca17919c554864124515498
         ;;
-    armv7-unknown-linux-gnueabihf)
-        deb_arch=armhf
-        appimage_arch=armhf
-        runtime_hash=e9060d37577b8a29914ec12d8740add24e19ff29012fb1fa0f60daf62db0688d
-        ;;
+    armv7-unknown-linux-gnueabihf) deb_arch=armhf ;;
     riscv64gc-unknown-linux-gnu) arch=riscv64; deb_arch=riscv64 ;;
     powerpc64le-unknown-linux-gnu) deb_arch=ppc64el ;;
     s390x-unknown-linux-gnu) deb_arch=s390x ;;
@@ -80,7 +76,6 @@ if [[ -n $appimage_arch ]]; then
         x86_64) tool_arch=x86_64; tool_hash=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 ;;
         aarch64) tool_arch=aarch64; tool_hash=f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158 ;;
         i[3-6]86) tool_arch=i686; tool_hash=7ad9ff47c203aae0149b18f6df9e3018b2e2f470ea644a0413e3ded39e9e3bdb ;;
-        armv7l) tool_arch=armhf; tool_hash=42b61cba5495d8aaf418a5c9a015a49b85ad92efabcbd3c341f1540440e4e23d ;;
         *) echo 'No appimagetool for this build host.' >&2; exit 1 ;;
     esac
     install -m755 packaging/linux/AppRun "$appdir/AppRun"
