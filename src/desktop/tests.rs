@@ -1183,6 +1183,7 @@ fn startup_restores_session_and_custom_font_and_typography_ui_validates_fonts() 
     d.shortcut("mod-,");
     d.frame();
     d.click("字体与排版");
+    d.wait_for(|d| d.app.preferences.detected_fonts.is_some());
     d.app.preferences.custom_font_draft = "NonExistentJoyTextFont999".into();
     d.frame();
     d.click("应用");

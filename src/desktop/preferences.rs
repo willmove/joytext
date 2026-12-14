@@ -56,7 +56,7 @@ pub(super) struct PreferencesState {
     pub(super) tab: PrefsTab,
     pub(super) custom_font_draft: String,
     font_feedback: Option<FontFeedback>,
-    detected_fonts: Option<Vec<String>>,
+    pub(super) detected_fonts: Option<Vec<String>>,
     font_scan: Option<mpsc::Receiver<Vec<String>>>,
     pub(super) shortcut_query: String,
     pub(super) recording: Option<Command>,
