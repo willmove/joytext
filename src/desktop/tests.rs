@@ -1143,10 +1143,15 @@ fn startup_restores_session_and_custom_font_and_typography_ui_validates_fonts() 
     fs::write(&file_a, "fn main() {}\n").unwrap();
     fs::write(&file_b, "# Hello\n").unwrap();
 
+    let sample_font = settings::discover_installed_fonts()
+        .into_iter()
+        .next()
+        .expect("at least one candidate font must be installed");
+
     let saved = Settings {
         language: InterfaceLanguage::SimplifiedChinese,
         font_preset: FontPreset::Custom,
-        font_family: "DejaVu Sans Mono".into(),
+        font_family: sample_font.clone(),
         restore_session: true,
         session_files: vec![file_a.clone(), file_b.clone()],
         session_active: 0,
@@ -1155,7 +1160,10 @@ fn startup_restores_session_and_custom_font_and_typography_ui_validates_fonts() 
     saved.write(&config).unwrap();
 
     let (app, options) = Editor::startup_with_dir(Some(config.clone()), vec![]);
-    assert_eq!(app.loaded_custom_font.as_deref(), Some("DejaVu Sans Mono"));
+    assert_eq!(
+        app.loaded_custom_font.as_deref(),
+        Some(sample_font.as_str())
+    );
     let mut ctx = Context::new(Theme::light());
     ctx.set_locale(options.locale);
     ctx.set_keymap(options.keymap);
@@ -1186,7 +1194,7 @@ fn startup_restores_session_and_custom_font_and_typography_ui_validates_fonts() 
             .any(|(_, node)| node.role() == Role::Alert
                 && node.value().is_some_and(|v| v.contains("未找到字体")))
     );
-    d.app.preferences.custom_font_draft = "DejaVu Sans Mono".into();
+    d.app.preferences.custom_font_draft = sample_font;
     d.frame();
     d.click("应用");
     assert!(

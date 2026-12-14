@@ -15,7 +15,7 @@ JoyText 是使用 Rust 与 CPUI 构建的原生桌面文本编辑器。它使用
 | Linux（glibc） | `x86_64`、`aarch64`、`i686`、`armv7`、`powerpc64le`、`riscv64`、`s390x` | 下载 `.deb` 或解压 `.tar.gz` 后运行 `./joytext`。前三种架构也提供 AppImage。 |
 | Alpine Linux 3.23（musl） | `x86_64`、`aarch64` | 解压 `JoyText-linux-musl-<架构>.tar.gz`，在图形会话运行 `./joytext`。 |
 
-[下载最新正式版及 SHA-256 校验清单](https://github.com/willmove/joytext/releases/latest) · [v0.2.0 发布说明 / Release Notes](docs/releases/v0.2.0.md)
+[下载最新正式版及 SHA-256 校验清单](https://github.com/willmove/joytext/releases/latest) · [v0.3.0 发布说明 / Release Notes](docs/releases/v0.3.0.md)
 
 ## 应用内更新
 
@@ -28,7 +28,7 @@ JoyText 是使用 Rust 与 CPUI 构建的原生桌面文本编辑器。它使用
 | Linux AppImage 或 `.tar.gz` | 支持，放在当前用户可写的目录运行。 |
 | Debian `.deb` | 下载新版 `.deb` 后通过软件包管理器安装。 |
 
-v0.1.0 用户需要手动下载并安装 v0.2.0。发布新版时，将 `Cargo.toml` 和 `Cargo.lock` 的版本同步后推送匹配的 `vX.Y.Z` 标签。构建、测试和打包全部通过后，GitHub Actions 会将对应架构的产物发布为正式版。
+v0.1.0 用户需要手动下载并安装新版，v0.2.0 及以上便携包支持通过应用内更新升级。发布新版时，将 `Cargo.toml` 和 `Cargo.lock` 的版本同步后推送匹配的 `vX.Y.Z` 标签。构建、测试和打包全部通过后，GitHub Actions 会将对应架构的产物发布为正式版。
 直接用 `cargo run` 启动的开发构建在更新对话框中提供下载入口。
 
 ## 从 main 下载最新构建

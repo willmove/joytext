@@ -180,7 +180,9 @@ impl Editor {
                 .filter(|path| path.is_file())
                 .cloned()
                 .collect();
-            pending_session_active = active_path.filter(|path| path.is_file());
+            pending_session_active = active_path
+                .filter(|path| path.is_file())
+                .map(|path| storage::resolve(&path).unwrap_or(path));
         }
         let options = Options::new("JoyText")
             .size(1060, 710)
@@ -741,43 +743,44 @@ impl Editor {
                         if let Some(index) = self.by_path(&loaded.path) {
                             self.activate(index);
                             self.finish_directory_open(ui, &loaded.path);
-                            return;
-                        }
-                        let reuse = self.tabs.len() == 1
-                            && self.tabs[0].file.is_none()
-                            && !self.tabs[0].doc.dirty()
-                            && self.tabs[0].doc.revision() == 0
-                            && self.save_dialog.is_none()
-                            && self.saving.is_empty();
-                        let id = self.next_id;
-                        self.next_id += 1;
-                        let tab = Tab {
-                            id,
-                            name: file_name(&loaded.path),
-                            doc: loaded.document,
-                            view: View::default(),
-                            language: None,
-                            file: Some((loaded.path.clone(), loaded.fingerprint)),
-                            recovery: None,
-                            dirty_since: None,
-                            auto_save_attempted: None,
-                        };
-                        if reuse {
-                            self.tabs[0] = tab;
                         } else {
-                            self.tabs.push(tab);
+                            let reuse = self.tabs.len() == 1
+                                && self.tabs[0].file.is_none()
+                                && !self.tabs[0].doc.dirty()
+                                && self.tabs[0].doc.revision() == 0
+                                && self.save_dialog.is_none()
+                                && self.saving.is_empty();
+                            let id = self.next_id;
+                            self.next_id += 1;
+                            let tab = Tab {
+                                id,
+                                name: file_name(&loaded.path),
+                                doc: loaded.document,
+                                view: View::default(),
+                                language: None,
+                                file: Some((loaded.path.clone(), loaded.fingerprint)),
+                                recovery: None,
+                                dirty_since: None,
+                                auto_save_attempted: None,
+                            };
+                            if reuse {
+                                self.tabs[0] = tab;
+                            } else {
+                                self.tabs.push(tab);
+                            }
+                            self.activate(self.tabs.len() - 1);
+                            self.notice.clear();
+                            self.remember(loaded.path.clone());
+                            self.finish_directory_open(ui, &loaded.path);
                         }
-                        self.activate(self.tabs.len() - 1);
-                        if self.opening.is_empty()
-                            && let Some(target) = self.pending_session_active.take()
-                            && let Some(index) = self.by_path(&target)
-                        {
-                            self.activate(index);
-                        }
-                        self.notice.clear();
-                        self.remember(loaded.path.clone());
-                        self.finish_directory_open(ui, &loaded.path);
                     }
+                }
+                if self.opening.is_empty()
+                    && self.initial.is_empty()
+                    && let Some(target) = self.pending_session_active.take()
+                    && let Some(index) = self.by_path(&target)
+                {
+                    self.activate(index);
                 }
             }
             Completion::Saved {
