@@ -125,6 +125,64 @@ pub const LANGUAGES: &[Language] = &{
     result
 };
 
+pub const COMMON_LANGUAGE_NAMES: &[&str] = &[
+    "C / C++",
+    "C#",
+    "CSS",
+    "Dockerfile",
+    "Go",
+    "HTML",
+    "Java",
+    "JavaScript / TypeScript",
+    "JSON",
+    "Kotlin",
+    "PHP",
+    "Python",
+    "Ruby",
+    "Rust",
+    "Shell",
+    "SQL",
+    "Swift",
+    "TOML",
+    "XML",
+    "YAML",
+];
+
+pub const ALPHABET_GROUPS: &[(&str, char, char)] = &[
+    ("A – B", 'A', 'B'),
+    ("C", 'C', 'C'),
+    ("D – F", 'D', 'F'),
+    ("G – H", 'G', 'H'),
+    ("I – L", 'I', 'L'),
+    ("M – P", 'M', 'P'),
+    ("Q – S", 'Q', 'S'),
+    ("T – Z", 'T', 'Z'),
+];
+
+pub fn by_name(name: &str) -> Option<&'static Language> {
+    LANGUAGES.iter().find(|language| language.name == name)
+}
+
+pub fn sorted_languages() -> Vec<&'static Language> {
+    let mut languages: Vec<_> = LANGUAGES.iter().collect();
+    languages.sort_unstable_by_key(|language| language.name.to_ascii_lowercase());
+    languages
+}
+
+pub fn languages_in_group(start: char, end: char) -> Vec<&'static Language> {
+    sorted_languages()
+        .into_iter()
+        .filter(|language| {
+            language
+                .name
+                .chars()
+                .next()
+                .map(|c| c.to_ascii_uppercase())
+                .is_some_and(|first| first >= start && first <= end)
+        })
+        .collect()
+}
+
 impl Language {
     fn is_stateful(&self) -> bool {
         self.grammar.is_some()

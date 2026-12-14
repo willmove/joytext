@@ -45,7 +45,11 @@ impl Editor {
                                 }
                             });
                             ui.menu_separator();
-                            commands::items(ui, &commands::FILE[2..], locale);
+                            commands::items(ui, &commands::FILE[2..5], locale);
+                            ui.menu_separator();
+                            commands::items(ui, &commands::FILE[5..6], locale);
+                            ui.menu_separator();
+                            commands::items(ui, &commands::FILE[6..], locale);
                         });
                         ui.menu(t(M::Edit)).children(|ui| {
                             commands::items(ui, &commands::EDIT[..6], locale);
@@ -55,6 +59,23 @@ impl Editor {
                         ui.menu(t(M::Search))
                             .children(|ui| commands::items(ui, commands::SEARCH, locale));
                         ui.menu(t(M::Format)).children(|ui| {
+                            static COMMON: LazyLock<Vec<&'static syntax::Language>> =
+                                LazyLock::new(|| {
+                                    syntax::COMMON_LANGUAGE_NAMES
+                                        .iter()
+                                        .filter_map(|name| syntax::by_name(name))
+                                        .collect()
+                                });
+                            static GROUPS: LazyLock<
+                                Vec<(&'static str, Vec<&'static syntax::Language>)>,
+                            > = LazyLock::new(|| {
+                                syntax::ALPHABET_GROUPS
+                                    .iter()
+                                    .map(|&(label, start, end)| {
+                                        (label, syntax::languages_in_group(start, end))
+                                    })
+                                    .collect()
+                            });
                             let tab = &mut self.tabs[self.active];
                             ui.submenu(t(M::Syntax)).children(|ui| {
                                 if ui
@@ -77,6 +98,32 @@ impl Editor {
                                     self.syntax_query.clear();
                                     self.focus_syntax = true;
                                     ui.open_dialog("syntax-picker");
+                                }
+                                ui.menu_separator();
+                                ui.submenu(t(M::CommonSyntax)).children(|ui| {
+                                    for &language in COMMON.iter() {
+                                        if ui
+                                            .menu_item(language.name)
+                                            .checked(tab.language == Some(language))
+                                            .clicked()
+                                        {
+                                            tab.language = Some(language);
+                                        }
+                                    }
+                                });
+                                ui.menu_separator();
+                                for (group_label, languages) in GROUPS.iter() {
+                                    ui.submenu(*group_label).children(|ui| {
+                                        for &language in languages {
+                                            if ui
+                                                .menu_item(language.name)
+                                                .checked(tab.language == Some(language))
+                                                .clicked()
+                                            {
+                                                tab.language = Some(language);
+                                            }
+                                        }
+                                    });
                                 }
                             });
                             ui.submenu(t(M::Encoding)).children(|ui| {
@@ -148,14 +195,8 @@ impl Editor {
                                         .menu_item(choice.name(locale))
                                         .checked(choice == self.prefs.language)
                                         .clicked()
-                                        && choice != self.prefs.language
                                     {
-                                        self.prefs.language = choice;
-                                        self.locale = choice.resolve();
-                                        ui.set_locale(self.locale.cpui());
-                                        self.notice.clear();
-                                        self.focus_editor = self.panel.is_none();
-                                        self.persist_prefs();
+                                        self.set_interface_language(ui, choice);
                                     }
                                 }
                             });
@@ -185,6 +226,7 @@ impl Editor {
                         (t(M::OpenFile), IconName::FolderOpen, Command::Open),
                         (t(M::SaveFile), IconName::Save, Command::Save),
                         (t(M::SearchLabel), IconName::Search, Command::Find),
+                        (t(M::Preferences), IconName::Settings, Command::Preferences),
                     ] {
                         if ui
                             .button(label)
@@ -205,11 +247,7 @@ impl Editor {
         if !ui.is_dialog_open("syntax-picker") {
             return;
         }
-        static SORTED: LazyLock<Vec<&syntax::Language>> = LazyLock::new(|| {
-            let mut languages: Vec<_> = syntax::LANGUAGES.iter().collect();
-            languages.sort_unstable_by_key(|language| language.name.to_ascii_lowercase());
-            languages
-        });
+        static SORTED: LazyLock<Vec<&syntax::Language>> = LazyLock::new(syntax::sorted_languages);
         let locale = self.locale;
         let t = |key| locale.text(key);
         let focus = std::mem::take(&mut self.focus_syntax);
@@ -528,6 +566,7 @@ impl App for Editor {
                     ui,
                     &mut tab.doc,
                     &self.prefs,
+                    self.loaded_custom_font.as_deref(),
                     language,
                     focus,
                     locale.text(M::Editor),
@@ -547,11 +586,13 @@ impl App for Editor {
                 }
             }
         }
+        self.preferences_sheet(ui);
         self.syntax_picker(ui);
         self.help_dialog(ui);
         self.update_dialog(ui);
         self.close_flow(ui);
         self.sync_recovery(ui);
+        self.sync_auto_save(ui);
         let t = &self.tabs[self.active];
         if self.search.as_ref().is_some_and(|cache| {
             cache.id != t.id || cache.revision != t.doc.revision() || cache.query != self.query
@@ -565,7 +606,7 @@ impl App for Editor {
         ));
     }
     fn close_requested(&mut self, _: Window) -> bool {
-        if self.closing == Some(Target::Update) {
+        if matches!(self.closing, Some(Target::Update | Target::Restart)) {
             return false;
         }
         if self.tabs.iter().any(|t| t.doc.dirty())
@@ -575,6 +616,7 @@ impl App for Editor {
             self.closing = Some(Target::Window);
             false
         } else {
+            self.sync_session();
             true
         }
     }

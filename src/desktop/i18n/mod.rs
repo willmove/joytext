@@ -92,6 +92,16 @@ impl InterfaceLanguage {
         }
     }
 
+    pub fn cjk_tag(self) -> Option<&'static str> {
+        match self {
+            Self::SimplifiedChinese => Some("zh-CN"),
+            Self::TraditionalChinese => Some("zh-TW"),
+            Self::Japanese => Some("ja"),
+            Self::Korean => Some("ko"),
+            _ => None,
+        }
+    }
+
     pub fn cpui(self) -> Locale {
         let mut locale = match self {
             Self::SimplifiedChinese => Locale::zh_cn(),

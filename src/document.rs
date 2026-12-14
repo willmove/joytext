@@ -153,6 +153,11 @@ impl Document {
             saved_revision: 0,
         }
     }
+    pub fn blank(encoding: Encoding, eol: Eol) -> Self {
+        let mut doc = Self::new("", encoding);
+        doc.state.eol = eol;
+        doc
+    }
     pub fn recovered(text: &str, encoding: Encoding, eol: Eol, selection: Selection) -> Self {
         let mut doc = Self::new(text, encoding);
         doc.state.eol = eol;
@@ -673,12 +678,18 @@ impl Document {
         );
     }
     pub fn trim_line_ends(&mut self) {
+        let mut changed = false;
         let mut output = String::with_capacity(self.text().len_bytes());
         for line in self.text().lines() {
             let raw = Cow::from(line);
             let body = raw.trim_end_matches(['\n', '\r']);
-            output.push_str(body.trim_end_matches([' ', '\t']));
+            let trimmed = body.trim_end_matches([' ', '\t']);
+            changed |= trimmed.len() != body.len();
+            output.push_str(trimmed);
             output.push_str(&raw[body.len()..]);
+        }
+        if !changed {
+            return;
         }
         let positions: Vec<_> = self
             .selections()
@@ -694,6 +705,16 @@ impl Document {
                 })
                 .collect(),
         );
+    }
+    pub fn ensure_final_newline(&mut self) {
+        let len = self.text().len_chars();
+        if len == 0 || matches!(self.text().char(len - 1), '\n' | '\r') {
+            return;
+        }
+        let selections: Vec<_> = self.selections().collect();
+        let eol = self.eol().text();
+        self.replace(len..len, eol);
+        self.set_selections(selections);
     }
 }
 

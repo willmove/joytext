@@ -5,8 +5,8 @@ use super::{
     settings::Settings,
 };
 use cpui::{
-    Color, CursorIcon, Font, FontSystem, Key, Painter, Rect, Response, Shortcut, Sizing, Theme, Ui,
-    accesskit::Role,
+    Color, CursorIcon, Font, FontSystem, Key, Painter, Rect, Response, Shortcut, Sizing,
+    TextDirection, Theme, Ui, accesskit::Role,
 };
 use joytext::{
     document::{Document, Selection},
@@ -21,14 +21,25 @@ struct Row {
 }
 
 #[derive(Clone, Copy, Default)]
+struct VisibleRow {
+    row: Row,
+    y: f32,
+    extra_after: f32,
+}
+
+#[derive(Clone, Copy, Default)]
 struct Geometry {
     width: f32,
     height: f32,
     gutter: f32,
     cell: f32,
     line_h: f32,
+    paragraph_gap: f32,
+    text_y: f32,
+    caret_y: f32,
+    caret_h: f32,
+    proportional: bool,
     cols: usize,
-    rows: usize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -51,7 +62,7 @@ pub struct View {
     lines: BTreeMap<usize, Line>,
     syntax: SyntaxCache,
     font: Option<(FontSystem, Font)>,
-    visible: Vec<Row>,
+    visible: Vec<VisibleRow>,
     drag: Option<Drag>,
     wheel: f32,
     wheel_x: f32,
@@ -65,6 +76,21 @@ const BAR: f32 = 10.0;
 const EXTRA_KEYS: &[Key] = &[Key::PageUp, Key::PageDown, Key::Tab, Key::Escape];
 
 impl View {
+    #[cfg(test)]
+    pub(super) fn line_height(&self) -> f32 {
+        self.geometry.line_h
+    }
+
+    #[cfg(test)]
+    pub(super) fn visible_row_y(&self, index: usize) -> Option<f32> {
+        self.visible.get(index).map(|entry| entry.y)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_proportional(&self) -> bool {
+        self.geometry.proportional
+    }
+
     fn prepare(
         &mut self,
         p: &Painter<'_>,
@@ -73,9 +99,17 @@ impl View {
         language: &'static Language,
     ) {
         let (width, height) = p.size();
-        let size = f32::from(prefs.font_size);
-        let cell = p.measure(Font::mono(size), "0").max(1.0);
-        let line_h = (size * 1.50).ceil();
+        let (fonts, font) = self.font.as_ref().unwrap().clone();
+        let size = font.size;
+        let metrics = fonts.metrics(font);
+        let cell = fonts.measure(font, "0").max(1.0);
+        let proportional = (fonts.measure(font, "i") - fonts.measure(font, "W")).abs() > 0.5;
+        let glyph_h = (metrics.ascent + metrics.descent).max(size);
+        let line_h = (size * prefs.line_height).ceil().max(glyph_h.ceil());
+        let paragraph_gap = f32::from(prefs.paragraph_spacing);
+        let text_y = ((line_h - glyph_h) * 0.5).max(0.0).floor();
+        let caret_h = (glyph_h + 2.0).ceil().min(line_h).max(1.0);
+        let caret_y = ((line_h - caret_h) * 0.5).max(0.0).floor();
         let digits = doc.text().len_lines().ilog10() + 1;
         let gutter = if prefs.numbers {
             22.0 + digits.max(2) as f32 * cell
@@ -83,16 +117,26 @@ impl View {
             9.0
         };
         let cols = (((width - gutter - BAR - 5.0) / cell).floor() as usize).max(2);
-        let rows = (((height - MARGIN - BAR) / line_h).floor() as usize).max(1);
+        let step_h = (line_h + if prefs.wrap { 0.0 } else { paragraph_gap }).max(1.0);
+        let rows = (((height - MARGIN - BAR) / step_h).floor() as usize).max(1);
+        let prev_cell = self.geometry.cell;
+        let prev_proportional = self.geometry.proportional;
         self.geometry = Geometry {
             width,
             height,
             gutter,
             cell,
             line_h,
+            paragraph_gap,
+            text_y,
+            caret_y,
+            caret_h,
+            proportional,
             cols,
-            rows,
         };
+        if (prev_cell - cell).abs() > 0.01 || prev_proportional != proportional {
+            self.max_cells = 0;
+        }
         let wrap = if prefs.wrap { cols } else { 0 };
         self.refresh_layout(doc, language, prefs.tab_width, wrap);
         if self.lines.len() > (rows * 4).max(160) {
@@ -103,6 +147,16 @@ impl View {
             .top
             .part
             .min(self.line(doc, self.top.line, language).parts() - 1);
+    }
+    fn extra_after(&mut self, doc: &Document, row: Row, language: &Language) -> f32 {
+        if self.geometry.paragraph_gap <= 0.0 {
+            return 0.0;
+        }
+        if row.part + 1 >= self.line(doc, row.line, language).parts() {
+            self.geometry.paragraph_gap
+        } else {
+            0.0
+        }
     }
     fn refresh_layout(
         &mut self,
@@ -166,10 +220,11 @@ impl View {
         let (line, scalar) = doc.line_column(at);
         let (fonts, font) = self.font.as_ref().unwrap().clone();
         let cell = self.geometry.cell;
+        let proportional = self.geometry.proportional;
         let layout = self.line(doc, line, language);
         let i = layout.at_scalar(scalar);
         let part = layout.part_at(i);
-        let x = if let Some(bidi) = BidiRow::new(layout, part) {
+        let x = if let Some(bidi) = BidiRow::shaped(layout, part, proportional) {
             fonts.caret_x(font, &bidi.text, bidi.direction(), bidi.byte_at(i)) / cell
         } else {
             (layout.stop(i).cell - layout.stop(layout.segment(part).start).cell) as f32
@@ -179,8 +234,9 @@ impl View {
     fn hit_test(&mut self, doc: &Document, language: &Language, row: Row, cell: f32) -> usize {
         let (fonts, font) = self.font.as_ref().unwrap().clone();
         let pixels = cell * self.geometry.cell;
+        let proportional = self.geometry.proportional;
         let layout = self.line(doc, row.line, language);
-        let index = if let Some(bidi) = BidiRow::new(layout, row.part) {
+        let index = if let Some(bidi) = BidiRow::shaped(layout, row.part, proportional) {
             let byte = fonts.index_at(font, &bidi.text, bidi.direction(), pixels);
             bidi.index_at(byte)
         } else {
@@ -188,8 +244,47 @@ impl View {
         };
         doc.at_line_column(row.line, layout.stop(index).scalar)
     }
+    fn row_at_y(
+        &mut self,
+        doc: &Document,
+        lang: &Language,
+        y: f32,
+        allow_edge_scroll: bool,
+    ) -> Row {
+        if self.visible.is_empty() {
+            return self.top;
+        }
+        if y < MARGIN {
+            return if allow_edge_scroll {
+                self.step(doc, self.top, -1, lang)
+            } else {
+                self.visible[0].row
+            };
+        }
+        for entry in &self.visible {
+            if y < entry.y + self.geometry.line_h + entry.extra_after {
+                return entry.row;
+            }
+        }
+        let last = self.visible.last().unwrap().row;
+        if allow_edge_scroll {
+            self.step(doc, last, 1, lang)
+        } else {
+            last
+        }
+    }
+    fn page_rows(&self) -> isize {
+        let area_h = self.geometry.height - BAR;
+        let full = self
+            .visible
+            .iter()
+            .filter(|entry| entry.y + self.geometry.line_h <= area_h)
+            .count();
+        full.max(1) as isize
+    }
     fn build_rows(&mut self, doc: &Document, language: &Language) {
         let g = self.geometry;
+        let area_h = (g.height - BAR).max(MARGIN + g.line_h);
         let (line, scalar) = doc.line_column(doc.selection().caret);
         let layout = self.line(doc, line, language);
         self.visual_col = layout.stop(layout.at_scalar(scalar)).cell;
@@ -199,8 +294,39 @@ impl View {
         if self.reveal {
             if caret < self.top {
                 self.top = caret;
-            } else if caret > self.step(doc, self.top, g.rows as isize - 1, language) {
-                self.top = self.step(doc, caret, 1 - g.rows as isize, language);
+            } else {
+                let mut probe = self.top;
+                let mut y = MARGIN;
+                let mut in_view = false;
+                while y + g.line_h <= area_h {
+                    if probe == caret {
+                        in_view = true;
+                        break;
+                    }
+                    y += g.line_h + self.extra_after(doc, probe, language);
+                    let next = self.step(doc, probe, 1, language);
+                    if next == probe {
+                        break;
+                    }
+                    probe = next;
+                }
+                if !in_view {
+                    let mut top = caret;
+                    let mut used = g.line_h;
+                    loop {
+                        let prev = self.step(doc, top, -1, language);
+                        if prev == top {
+                            break;
+                        }
+                        let add = g.line_h + self.extra_after(doc, prev, language);
+                        if MARGIN + used + add > area_h {
+                            break;
+                        }
+                        used += add;
+                        top = prev;
+                    }
+                    self.top = top;
+                }
             }
             if x < self.left {
                 self.left = x;
@@ -214,16 +340,27 @@ impl View {
         }
         self.visible.clear();
         let mut row = self.top;
-        for _ in 0..=g.rows {
-            self.visible.push(row);
+        let mut y = MARGIN;
+        while y < area_h {
             let layout = self.line(doc, row.line, language);
             let mut width = layout.stop(layout.count()).cell;
-            if layout.bidi && self.cache_key.unwrap().2 == 0 {
+            let extra_after = if g.paragraph_gap > 0.0 && row.part + 1 >= layout.parts() {
+                g.paragraph_gap
+            } else {
+                0.0
+            };
+            if (layout.bidi || g.proportional) && self.cache_key.unwrap().2 == 0 {
                 let (fonts, font) = self.font.as_ref().unwrap();
-                let bidi = BidiRow::new(&self.lines[&row.line], 0).unwrap();
-                width = (fonts.measure(*font, &bidi.text) / g.cell).ceil() as usize;
+                let shaped = BidiRow::shaped(&self.lines[&row.line], 0, g.proportional).unwrap();
+                width = (fonts.measure(*font, &shaped.text) / g.cell).ceil() as usize;
             }
             self.max_cells = self.max_cells.max(width);
+            self.visible.push(VisibleRow {
+                row,
+                y,
+                extra_after,
+            });
+            y += g.line_h + extra_after;
             let next = self.step(doc, row, 1, language);
             if next == row {
                 break;
@@ -245,15 +382,18 @@ impl View {
         self.build_rows(doc, language);
         let g = self.geometry;
         let theme = *p.theme();
-        let font = Font::mono(f32::from(prefs.font_size));
+        let (fonts, font) = self.font.as_ref().unwrap().clone();
         p.opaque();
         p.rect(Rect::new(0.0, 0.0, g.width, g.height), theme.background);
         let (caret_row, _) = self.caret_pos(doc, language, doc.selection().caret);
-        let (fonts, _) = self.font.as_ref().unwrap().clone();
         let mut by_row = BTreeMap::<Row, Vec<(f32, bool)>>::new();
+        let last_line = self
+            .visible
+            .last()
+            .map_or(self.top.line, |entry| entry.row.line);
         for (i, selection) in doc.selections().enumerate() {
             let line = doc.line_column(selection.caret).0;
-            if line < self.top.line || line > self.visible.last().unwrap().line {
+            if line < self.top.line || line > last_line {
                 continue;
             }
             let (row, cell) = self.caret_pos(doc, language, selection.caret);
@@ -266,8 +406,9 @@ impl View {
             .collect();
         selections.sort_unstable_by_key(|range| range.start);
         let area_h = g.height - BAR;
-        for (n, &row) in self.visible.iter().enumerate() {
-            let y = MARGIN + n as f32 * g.line_h;
+        for &entry in &self.visible {
+            let row = entry.row;
+            let y = entry.y;
             if y >= area_h {
                 break;
             }
@@ -281,7 +422,7 @@ impl View {
             let base = doc.text().line_to_char(row.line);
             let first = base + layout.stop(segment.start).scalar;
             let last = base + layout.stop(segment.end).scalar;
-            let bidi = BidiRow::new(layout, row.part);
+            let bidi = BidiRow::shaped(layout, row.part, g.proportional);
             let bidi_x = g.gutter - self.left as f32 * g.cell;
             let mut highlight = |left: f32, right: f32| {
                 let left = left.max(g.gutter);
@@ -328,18 +469,22 @@ impl View {
                 }
             }
             if let Some(bidi) = &bidi {
-                let bytes = layout.stop(segment.start).byte..layout.stop(segment.end).byte;
-                let token = layout
-                    .colors
-                    .iter()
-                    .find(|(range, _)| range.start <= bytes.start && range.end >= bytes.end)
-                    .map(|(_, token)| *token);
-                p.text(
-                    font,
-                    (bidi_x, y + 2.0),
-                    &bidi.text,
-                    token_color(&theme, token),
-                );
+                if layout.bidi {
+                    let bytes = layout.stop(segment.start).byte..layout.stop(segment.end).byte;
+                    let token = layout
+                        .colors
+                        .iter()
+                        .find(|(range, _)| range.start <= bytes.start && range.end >= bytes.end)
+                        .map(|(_, token)| *token);
+                    p.text(
+                        font,
+                        (bidi_x, y + g.text_y),
+                        &bidi.text,
+                        token_color(&theme, token),
+                    );
+                } else {
+                    paint_shaped_text(p, &fonts, layout, bidi, font, bidi_x, y + g.text_y);
+                }
                 if self.left > 0 {
                     // The painter clips to the canvas, so keep scrolled text out of the gutter.
                     let fill = if row == caret_row {
@@ -350,7 +495,7 @@ impl View {
                     p.rect(Rect::new(0.0, y, g.gutter, g.line_h), fill);
                 }
             } else {
-                paint_text(p, layout, segment, origin, g, font, y);
+                paint_text(p, layout, segment, origin, g, font, y + g.text_y);
             }
             if prefs.numbers && row.part == 0 {
                 let digits = (row.line + 1).to_string();
@@ -361,7 +506,7 @@ impl View {
                 };
                 p.text(
                     font,
-                    (g.gutter - 14.0 - digits.len() as f32 * g.cell, y + 2.0),
+                    (g.gutter - 14.0 - digits.len() as f32 * g.cell, y + g.text_y),
                     digits,
                     color,
                 );
@@ -372,7 +517,7 @@ impl View {
                     if cx < g.gutter || cx > g.width - BAR {
                         continue;
                     }
-                    p.rect(Rect::new(cx, y + 2.0, 1.6, g.line_h - 4.0), theme.accent);
+                    p.rect(Rect::new(cx, y + g.caret_y, 1.6, g.caret_h), theme.accent);
                     if primary && let Some(ime) = p.ime() {
                         let composed = ime.preedit().to_owned();
                         let offset = ime
@@ -384,7 +529,7 @@ impl View {
                         if !composed.is_empty() {
                             let w = p.measure(font, &composed);
                             p.rect(Rect::new(cx, y, w, g.line_h), theme.surface);
-                            p.text(font, (cx, y + 2.0), composed, theme.foreground);
+                            p.text(font, (cx, y + g.text_y), composed, theme.foreground);
                             p.line(
                                 (cx, y + g.line_h - 2.0),
                                 (cx + w, y + g.line_h - 2.0),
@@ -406,7 +551,7 @@ impl View {
             );
         }
         let top = self.fraction(doc, self.top);
-        let bottom = self.visible.last().copied().unwrap_or(self.top);
+        let bottom = self.visible.last().map_or(self.top, |entry| entry.row);
         let coverage = ((self.fraction(doc, bottom) - top)
             + 1.0 / (doc.text().len_lines() * self.lines[&bottom.line].parts()) as f32)
             .clamp(0.0, 1.0);
@@ -535,8 +680,7 @@ impl View {
                 Drag::Text
             });
             if self.drag == Some(Drag::Text) && input.command {
-                let n = ((y - MARGIN) / g.line_h).floor() as isize;
-                let row = self.step(doc, self.top, n.clamp(0, g.rows as isize), lang);
+                let row = self.row_at_y(doc, lang, y, false);
                 let at = self.hit_test(doc, lang, row, (x - g.gutter) / g.cell + self.left as f32);
                 doc.toggle_caret(at);
                 self.drag = None;
@@ -568,8 +712,7 @@ impl View {
                         (fraction * self.max_cells.saturating_sub(g.cols) as f32).round() as usize;
                 }
                 Drag::Text | Drag::Gutter => {
-                    let n = ((y - MARGIN) / g.line_h).floor() as isize;
-                    let row = self.step(doc, self.top, n.clamp(-1, g.rows as isize), lang);
+                    let row = self.row_at_y(doc, lang, y, !input.pressed);
                     let at =
                         self.hit_test(doc, lang, row, (x - g.gutter) / g.cell + self.left as f32);
                     if drag == Drag::Gutter {
@@ -604,7 +747,14 @@ impl View {
             } else {
                 (input.scroll_x, input.scroll)
             };
-            self.wheel += dy / g.line_h;
+            let step_h = (g.line_h
+                + if self.cache_key.unwrap().2 == 0 {
+                    g.paragraph_gap
+                } else {
+                    0.0
+                })
+            .max(1.0);
+            self.wheel += dy / step_h;
             self.wheel_x += dx / g.cell;
             self.top = self.step(doc, self.top, self.wheel.trunc() as isize, lang);
             self.left = self
@@ -617,18 +767,20 @@ impl View {
         }
         false
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut Ui<'_>,
         doc: &mut Document,
         prefs: &Settings,
+        loaded_custom_font: Option<&str>,
         language: &'static Language,
         focus: bool,
         editor_label: &str,
     ) -> Response {
         self.font = Some((
             ui.font_system().clone(),
-            Font::mono(f32::from(prefs.font_size)),
+            prefs.editor_font(loaded_custom_font),
         ));
         let editor = ui
             .canvas(Sizing::FILL, Sizing::FILL)
@@ -729,8 +881,8 @@ impl View {
                 }
                 Key::Up => self.vertical(doc, language, -1, extend),
                 Key::Down => self.vertical(doc, language, 1, extend),
-                Key::PageUp => self.vertical(doc, language, -(self.geometry.rows as isize), extend),
-                Key::PageDown => self.vertical(doc, language, self.geometry.rows as isize, extend),
+                Key::PageUp => self.vertical(doc, language, -self.page_rows(), extend),
+                Key::PageDown => self.vertical(doc, language, self.page_rows(), extend),
                 Key::Home | Key::End => doc.map_selections(|doc, s| {
                     let start = key == Key::Home;
                     let at = if !cfg!(target_os = "macos") && ui.input().command {
@@ -785,6 +937,53 @@ impl View {
     }
 }
 
+fn paint_shaped_text(
+    p: &mut Painter<'_>,
+    fonts: &FontSystem,
+    layout: &Line,
+    shaped: &BidiRow<'_>,
+    font: Font,
+    origin_x: f32,
+    y: f32,
+) {
+    let theme = *p.theme();
+    let total = shaped.text.len();
+    if total == 0 {
+        return;
+    }
+    let mut cursor = 0usize;
+    for (range, token) in &layout.colors {
+        let a = shaped.text_byte_for_source(range.start);
+        let b = shaped.text_byte_for_source(range.end);
+        if b <= cursor {
+            continue;
+        }
+        if a > cursor {
+            let x = origin_x + fonts.caret_x(font, &shaped.text, TextDirection::Ltr, cursor);
+            p.text(font, (x, y), &shaped.text[cursor..a], theme.foreground);
+            cursor = a;
+        }
+        let start = a.max(cursor);
+        if b > start {
+            let x = origin_x + fonts.caret_x(font, &shaped.text, TextDirection::Ltr, start);
+            p.text(
+                font,
+                (x, y),
+                &shaped.text[start..b],
+                token_color(&theme, Some(*token)),
+            );
+            cursor = b;
+        }
+        if cursor >= total {
+            break;
+        }
+    }
+    if cursor < total {
+        let x = origin_x + fonts.caret_x(font, &shaped.text, TextDirection::Ltr, cursor);
+        p.text(font, (x, y), &shaped.text[cursor..], theme.foreground);
+    }
+}
+
 fn paint_text(
     p: &mut Painter<'_>,
     layout: &Line,
@@ -834,7 +1033,7 @@ fn paint_text(
         let x = g.gutter + (start.cell - origin) as f32 * g.cell;
         p.text(
             font,
-            (x, y + 2.0),
+            (x, y),
             &layout.text[start.byte..layout.stop(index).byte],
             color,
         );

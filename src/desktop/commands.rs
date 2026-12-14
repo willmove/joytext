@@ -1,10 +1,11 @@
 use super::i18n::{InterfaceLanguage, Message as M};
-use cpui::{Keymap, Ui};
+use cpui::{Action, Key, KeyCode, Keymap, Shortcut, Ui};
 
 cpui::actions! {
     pub enum Command {
         New = "file.new", Open = "file.open", Save = "file.save", SaveAs = "file.save-as",
-        Close = "file.close", Quit = "app.quit", NextTab = "tab.next", PreviousTab = "tab.previous",
+        Close = "file.close", Preferences = "app.preferences", Quit = "app.quit",
+        NextTab = "tab.next", PreviousTab = "tab.previous",
         Undo = "edit.undo", Redo = "edit.redo", Copy = "edit.copy", Cut = "edit.cut",
         Paste = "edit.paste", SelectAll = "edit.select-all", Duplicate = "edit.duplicate-line",
         Trim = "edit.trim", Upper = "edit.upper", Lower = "edit.lower",
@@ -26,6 +27,7 @@ pub const FILE: &[Item] = &[
     (Save, M::Save, "mod-s"),
     (SaveAs, M::SaveAs, "mod-shift-s"),
     (Close, M::CloseTab, "mod-w"),
+    (Preferences, M::PreferencesMenu, "mod-,"),
     (Quit, M::Quit, "mod-q"),
 ];
 pub const EDIT: &[Item] = &[
@@ -65,6 +67,14 @@ pub const HELP: &[Item] = &[
     (CheckUpdates, M::CheckUpdates, ""),
     (About, M::About, ""),
 ];
+pub const GROUPS: &[(M, &[Item])] = &[
+    (M::File, FILE),
+    (M::Edit, EDIT),
+    (M::Search, SEARCH),
+    (M::View, VIEW),
+    (M::Help, HELP),
+];
+
 pub fn keymap() -> Keymap {
     let mut keys = Keymap::new();
     for &(cmd, _, key) in [FILE, EDIT, SEARCH, VIEW, HELP].into_iter().flatten() {
@@ -75,8 +85,92 @@ pub fn keymap() -> Keymap {
     keys.bind("mod-tab", NextTab)
         .bind("mod-shift-tab", PreviousTab)
 }
+
 pub fn items(ui: &mut Ui<'_>, entries: &[Item], language: InterfaceLanguage) {
     for &(cmd, title, _) in entries {
         ui.menu_item(language.text(title)).action(cmd);
     }
+}
+
+pub fn label(cmd: Command) -> M {
+    GROUPS
+        .iter()
+        .flat_map(|(_, items)| items.iter())
+        .find(|&&(entry, _, _)| entry == cmd)
+        .map_or(M::Preferences, |&(_, message, _)| message)
+}
+
+pub fn by_name(name: &str) -> Option<Command> {
+    Command::all()
+        .iter()
+        .copied()
+        .find(|cmd| cmd.name() == name)
+}
+
+pub fn is_bindable(shortcut: Shortcut) -> bool {
+    if shortcut.to_text().is_none() {
+        return false;
+    }
+    let has_mod = shortcut.mods.cmd || shortcut.mods.ctrl || shortcut.mods.alt;
+    match shortcut.key {
+        KeyCode::Char(_) => has_mod,
+        KeyCode::Named(
+            Key::F1
+            | Key::F2
+            | Key::F3
+            | Key::F4
+            | Key::F5
+            | Key::F6
+            | Key::F7
+            | Key::F8
+            | Key::F9
+            | Key::F10
+            | Key::F11
+            | Key::F12,
+        ) => true,
+        KeyCode::Named(Key::Escape) => false,
+        KeyCode::Named(_) => has_mod,
+    }
+}
+
+pub fn differs_from_default(current: &Keymap, defaults: &Keymap, cmd: Command) -> bool {
+    let cur: Vec<_> = current.keys(cmd).collect();
+    let def: Vec<_> = defaults.keys(cmd).collect();
+    cur != def
+}
+
+pub fn has_custom_bindings(current: &Keymap) -> bool {
+    let defaults = keymap();
+    Command::all()
+        .iter()
+        .any(|&cmd| differs_from_default(current, &defaults, cmd))
+}
+
+pub fn serialize_overrides(current: &Keymap) -> String {
+    let defaults = keymap();
+    let mut changed = Vec::new();
+    for &cmd in Command::all() {
+        if differs_from_default(current, &defaults, cmd) {
+            let keys: Vec<String> = current.keys(cmd).filter_map(Shortcut::to_text).collect();
+            changed.push((cmd, keys));
+        }
+    }
+    if changed.is_empty() {
+        return String::new();
+    }
+    let mut output = String::from("# JoyText keyboard shortcuts\n");
+    // Clear overridden commands first so key swaps reload with zero conflict warnings.
+    for (cmd, _) in &changed {
+        output.push_str(cmd.name());
+        output.push_str(" =\n");
+    }
+    for (cmd, keys) in &changed {
+        if !keys.is_empty() {
+            output.push_str(cmd.name());
+            output.push_str(" = ");
+            output.push_str(&keys.join(", "));
+            output.push('\n');
+        }
+    }
+    output
 }

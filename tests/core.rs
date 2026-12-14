@@ -381,6 +381,94 @@ fn markdown_fences_keep_language_state_and_relex_after_edits() {
 }
 
 #[test]
+fn blank_document_defaults_and_save_formatting_preserve_selections() {
+    let mut doc = Document::blank(Encoding::Utf8Bom, Eol::CrLf);
+    assert_eq!(doc.encoding(), Encoding::Utf8Bom);
+    assert_eq!(doc.eol(), Eol::CrLf);
+    assert!(!doc.dirty());
+    assert_eq!(doc.revision(), 0);
+
+    doc.ensure_final_newline();
+    assert_eq!(doc.text(), "");
+    assert!(!doc.dirty());
+
+    doc.insert("hello   \r\nworld\t ");
+    doc.select(2, 5);
+    let before_rev = doc.revision();
+    doc.trim_line_ends();
+    assert_eq!(doc.text(), "hello\r\nworld");
+    assert!(doc.revision() > before_rev);
+    assert_eq!(doc.selection().range(), 2..5);
+
+    let clean_rev = doc.revision();
+    doc.trim_line_ends();
+    assert_eq!(doc.revision(), clean_rev);
+
+    doc.ensure_final_newline();
+    assert_eq!(doc.text(), "hello\r\nworld\r\n");
+    assert_eq!(doc.selection().range(), 2..5);
+
+    let newline_rev = doc.revision();
+    doc.ensure_final_newline();
+    assert_eq!(doc.revision(), newline_rev);
+}
+
+#[test]
+fn syntax_menu_groups_cover_every_language_and_new_grammars_parse() {
+    use joytext::syntax::{self, Token};
+    use std::{collections::HashSet, path::Path};
+
+    assert!(syntax::LANGUAGES.len() >= 140);
+    for &name in syntax::COMMON_LANGUAGE_NAMES {
+        assert!(
+            syntax::by_name(name).is_some(),
+            "missing common language {name}"
+        );
+    }
+
+    let mut seen = HashSet::new();
+    for &(_, start, end) in syntax::ALPHABET_GROUPS {
+        let group = syntax::languages_in_group(start, end);
+        assert!(!group.is_empty(), "empty syntax group {start}..={end}");
+        for language in group {
+            assert!(
+                seen.insert(language.name),
+                "duplicate language {}",
+                language.name
+            );
+        }
+    }
+    assert_eq!(seen.len(), syntax::LANGUAGES.len());
+
+    for (path, expected, sample, token) in [
+        ("shader.wgsl", "WGSL", "fn main() {}", Token::Keyword),
+        ("main.odin", "Odin", "package main", Token::Keyword),
+        ("notes.org", "Org Mode", "* Heading", Token::Heading),
+        (
+            "service.http",
+            "HTTP",
+            "GET https://example.com HTTP/1.1",
+            Token::Keyword,
+        ),
+        (
+            "proof.lean",
+            "Lean 4",
+            "theorem demo : True := trivial",
+            Token::Keyword,
+        ),
+        ("boot.asm", "x86_64 Assembly", "; comment", Token::Comment),
+    ] {
+        let detected = syntax::detect(Some(Path::new(path)));
+        assert_eq!(detected.name, expected, "{path}");
+        let spans = syntax::tokens(sample, detected);
+        assert!(
+            spans.iter().any(|(_, kind)| *kind == token),
+            "{path}: {spans:?}"
+        );
+    }
+}
+
+#[test]
 fn code_highlighting_tracks_multiline_comments_and_strings() {
     use joytext::syntax::{self, SyntaxCache, Token};
     use std::path::Path;

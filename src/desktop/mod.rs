@@ -5,6 +5,7 @@ mod help;
 mod i18n;
 mod interface;
 mod line;
+mod preferences;
 mod recovery;
 mod settings;
 #[cfg(test)]
@@ -14,7 +15,7 @@ mod view;
 mod worker;
 
 use commands::Command;
-use cpui::{Color, FileDialog, FileDialogOutcome, Options, Theme, Ui};
+use cpui::{Color, FileDialog, FileDialogOutcome, Keymap, Options, Theme, Ui};
 use i18n::{InterfaceLanguage, Message as M};
 use joytext::{
     document::Document,
@@ -35,6 +36,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 use view::View;
 use worker::{Completion, Job, SearchOp, SearchTask, Worker};
@@ -47,6 +49,8 @@ struct Tab {
     view: View,
     language: Option<&'static Language>,
     recovery: Option<(PathBuf, u64)>,
+    dirty_since: Option<(u64, Instant)>,
+    auto_save_attempted: Option<u64>,
 }
 
 impl Tab {
@@ -69,9 +73,10 @@ enum Target {
     Tab(u64),
     Window,
     Update,
+    Restart,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Panel {
     Find,
     Replace,
@@ -121,6 +126,9 @@ pub struct Editor {
     markdown_topic: help::MarkdownTopic,
     syntax_query: String,
     focus_syntax: bool,
+    loaded_custom_font: Option<String>,
+    pending_session_active: Option<PathBuf>,
+    preferences: preferences::PreferencesState,
     updater: updater::Updater,
     restart: Rc<Cell<Option<std::process::Command>>>,
 }
@@ -131,6 +139,9 @@ impl Editor {
             .filter(|p| !p.is_empty())
             .map(PathBuf::from)
             .or_else(|| dirs::config_dir().map(|p| p.join("joytext")));
+        Self::startup_with_dir(dir, files)
+    }
+    fn startup_with_dir(dir: Option<PathBuf>, mut files: Vec<PathBuf>) -> (Self, Options) {
         let system = InterfaceLanguage::System.resolve();
         let mut notice = String::new();
         let prefs = dir
@@ -159,11 +170,24 @@ impl Editor {
                 _ => {}
             }
         }
+        let (fonts, loaded_custom_font) = prefs.build_font_set(locale);
+        let mut pending_session_active = None;
+        if files.is_empty() && prefs.restore_session {
+            let active_path = prefs.session_files.get(prefs.session_active).cloned();
+            files = prefs
+                .session_files
+                .iter()
+                .filter(|path| path.is_file())
+                .cloned()
+                .collect();
+            pending_session_active = active_path.filter(|path| path.is_file());
+        }
         let options = Options::new("JoyText")
             .size(1060, 710)
             .min_size(560, 360)
             .locale(locale.cpui())
             .appearance(prefs.mode.into())
+            .fonts(fonts)
             .keymap(keymap)
             .themes(
                 Theme::light().with_accent(Color::hex(0x176e71)),
@@ -175,13 +199,17 @@ impl Editor {
         let options = options.app_id("io.github.willmove.joytext");
         let options = options.icon(icon);
         let mut app = Self::new(prefs, dir, files, notice);
+        app.loaded_custom_font = loaded_custom_font;
+        app.pending_session_active = pending_session_active;
         #[cfg(windows)]
         let update_error = crate::update::cleanup();
         #[cfg(not(windows))]
         let update_error = None;
         app.updater =
             updater::Updater::startup(crate::update::Installation::detect(), update_error);
-        app.restore_recovery();
+        if app.prefs.crash_recovery {
+            app.restore_recovery();
+        }
         (app, options)
     }
     pub fn restart_handle(&self) -> Rc<Cell<Option<std::process::Command>>> {
@@ -226,6 +254,9 @@ impl Editor {
             markdown_topic: help::MarkdownTopic::default(),
             syntax_query: String::new(),
             focus_syntax: false,
+            loaded_custom_font: None,
+            pending_session_active: None,
+            preferences: preferences::PreferencesState::default(),
             updater: updater::Updater::default(),
             restart: Rc::default(),
         };
@@ -235,14 +266,20 @@ impl Editor {
     fn blank(&mut self) {
         let id = self.next_id;
         self.next_id += 1;
+        let doc = Document::blank(
+            self.prefs.default_encoding,
+            self.prefs.default_eol.resolve(),
+        );
         self.tabs.push(Tab {
             id,
             name: String::new(),
             file: None,
-            doc: Document::default(),
+            doc,
             view: View::default(),
             language: None,
             recovery: None,
+            dirty_since: None,
+            auto_save_attempted: None,
         });
         self.activate(self.tabs.len() - 1);
     }
@@ -251,6 +288,7 @@ impl Editor {
         self.focus_editor = true;
         self.search = None;
         self.stop_search();
+        self.sync_session();
     }
     fn restore_recovery(&mut self) {
         let Some(config) = &self.config else { return };
@@ -293,6 +331,8 @@ impl Editor {
                 doc: document,
                 view,
                 language: None,
+                dirty_since: None,
+                auto_save_attempted: None,
             });
         }
         if count > 0 {
@@ -306,6 +346,9 @@ impl Editor {
         }
     }
     fn sync_recovery(&mut self, ui: &Ui<'_>) {
+        if !self.prefs.crash_recovery {
+            return;
+        }
         let Some(recovery) = &mut self.recovery else {
             return;
         };
@@ -340,6 +383,150 @@ impl Editor {
                 );
             }
         }
+    }
+    fn set_crash_recovery(&mut self, ui: &Ui<'_>, enabled: bool) {
+        self.prefs.crash_recovery = enabled;
+        self.persist_prefs();
+        if enabled {
+            if self.recovery.is_none()
+                && let Some(config) = &self.config
+            {
+                match Recovery::open(config) {
+                    Ok((recovery, _, _)) => self.recovery = Some(recovery),
+                    Err(e) => {
+                        self.notice = self.locale.format(M::ReadRecovery, &[&e]).to_string();
+                    }
+                }
+            }
+        } else if let Some(mut recovery) = self.recovery.take() {
+            let waker = ui.waker();
+            for tab in &mut self.tabs {
+                if let Some((path, _)) = tab.recovery.take() {
+                    recovery.queue(&waker, path, None);
+                }
+            }
+            drop(recovery);
+        }
+    }
+    fn set_interface_language(&mut self, ui: &mut Ui<'_>, choice: InterfaceLanguage) {
+        if choice == self.prefs.language {
+            return;
+        }
+        self.prefs.language = choice;
+        self.locale = choice.resolve();
+        ui.set_locale(self.locale.cpui());
+        self.notice.clear();
+        self.focus_editor = self.panel.is_none() && !ui.is_dialog_open("preferences");
+        self.persist_prefs();
+    }
+    fn apply_keymap(&mut self, ui: &mut Ui<'_>, keymap: Keymap) {
+        ui.set_keymap(keymap.clone());
+        if let Some(dir) = &self.config
+            && let Err(e) = settings::write_keymap(dir, &keymap)
+        {
+            self.notice = self.locale.format(M::WriteKeymap, &[&e]).to_string();
+        }
+    }
+    fn sync_session(&mut self) {
+        if !self.prefs.restore_session || !self.initial.is_empty() || !self.opening.is_empty() {
+            return;
+        }
+        let mut files = Vec::new();
+        let mut active_index = 0;
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if let Some((path, _)) = &tab.file {
+                if i == self.active {
+                    active_index = files.len();
+                }
+                files.push(path.clone());
+            }
+        }
+        if self.prefs.session_files != files || self.prefs.session_active != active_index {
+            self.prefs.session_files = files;
+            self.prefs.session_active = active_index;
+            self.persist_prefs();
+        }
+    }
+    fn sync_auto_save(&mut self, ui: &mut Ui<'_>) {
+        if !self.prefs.auto_save || self.closing.is_some() || self.save_dialog.is_some() {
+            for tab in &mut self.tabs {
+                tab.dirty_since = None;
+            }
+            return;
+        }
+        let interval = Duration::from_secs(u64::from(self.prefs.auto_save_interval));
+        let now = Instant::now();
+        let mut next_wake: Option<Duration> = None;
+        let mut due = Vec::new();
+        for tab in &mut self.tabs {
+            if !tab.doc.dirty() || tab.file.is_none() {
+                tab.dirty_since = None;
+                tab.auto_save_attempted = None;
+                continue;
+            }
+            if self.saving.contains_key(&tab.id) {
+                continue;
+            }
+            let rev = tab.doc.revision();
+            if tab.auto_save_attempted == Some(rev) {
+                continue;
+            }
+            let started = match tab.dirty_since {
+                Some((_, started)) => started,
+                None => {
+                    tab.dirty_since = Some((rev, now));
+                    now
+                }
+            };
+            let elapsed = now.saturating_duration_since(started);
+            if elapsed >= interval {
+                tab.auto_save_attempted = Some(rev);
+                tab.dirty_since = None;
+                let (path, hash) = tab.file.clone().unwrap();
+                due.push((tab.id, path, hash));
+            } else {
+                let remaining = interval - elapsed;
+                next_wake = Some(next_wake.map_or(remaining, |cur| cur.min(remaining)));
+            }
+        }
+        for (id, path, hash) in due {
+            self.write(ui, id, path, Expected::Original(hash), false);
+        }
+        if let Some(delay) = next_wake {
+            ui.request_repaint_after(delay);
+        }
+    }
+    fn reset_all_preferences(&mut self, ui: &mut Ui<'_>) {
+        let recent = std::mem::take(&mut self.prefs.recent);
+        self.prefs = Settings {
+            recent,
+            ..Settings::default()
+        };
+        self.locale = self.prefs.language.resolve();
+        ui.set_locale(self.locale.cpui());
+        ui.set_appearance(self.prefs.mode.into());
+        self.preferences.custom_font_draft.clear();
+        self.apply_keymap(ui, commands::keymap());
+        self.set_crash_recovery(ui, true);
+        self.tabs[self.active].view.reveal = true;
+        self.persist_prefs();
+    }
+    fn prepare_restart(&mut self) -> bool {
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(error) => {
+                self.notice = self.locale.format(M::RestartFailed, &[&error]).to_string();
+                return false;
+            }
+        };
+        let mut command = std::process::Command::new(exe);
+        for tab in &self.tabs {
+            if let Some((path, _)) = &tab.file {
+                command.arg(path);
+            }
+        }
+        self.restart.set(Some(command));
+        true
     }
     fn stop_search(&mut self) {
         self.search_generation.fetch_add(1, Ordering::Relaxed);
@@ -422,7 +609,7 @@ impl Editor {
         }
         let tab = &self.tabs[index];
         if !save_as && let Some((path, hash)) = tab.file.clone() {
-            self.write(ui, id, path, Expected::Original(hash));
+            self.write(ui, id, path, Expected::Original(hash), true);
         } else {
             let name = if tab.file.is_some() {
                 tab.name.clone()
@@ -441,7 +628,14 @@ impl Editor {
             ui.show_file_dialog("save-as", dialog);
         }
     }
-    fn write(&mut self, ui: &Ui<'_>, id: u64, path: PathBuf, expected: Expected) {
+    fn write(
+        &mut self,
+        ui: &Ui<'_>,
+        id: u64,
+        path: PathBuf,
+        expected: Expected,
+        apply_save_format: bool,
+    ) {
         let Some(index) = self.by_id(id) else { return };
         if self.by_path(&path).is_some_and(|other| other != index)
             || self.saving.values().any(|p| p == &path)
@@ -450,6 +644,14 @@ impl Editor {
             self.notice = self.locale.text(M::PathInUse).into();
             self.cancel_close();
             return;
+        }
+        if apply_save_format {
+            if self.prefs.trim_trailing_on_save {
+                self.tabs[index].doc.trim_line_ends();
+            }
+            if self.prefs.insert_final_newline {
+                self.tabs[index].doc.ensure_final_newline();
+            }
         }
         let snapshot = self.tabs[index].doc.snapshot();
         if self.submit(
@@ -468,6 +670,7 @@ impl Editor {
     }
     fn dialog_results(&mut self, ui: &mut Ui<'_>) {
         self.directory_dialog_result(ui);
+        self.font_dialog_result(ui);
         match ui.file_dialog_outcome("open") {
             Some(FileDialogOutcome::Chosen(paths)) => {
                 for p in paths.iter().cloned() {
@@ -500,7 +703,7 @@ impl Editor {
                             } else {
                                 Expected::New
                             };
-                            self.write(ui, id, path, expected);
+                            self.write(ui, id, path, expected, true);
                         }
                         Err(e) => {
                             self.notice = self
@@ -556,6 +759,8 @@ impl Editor {
                             language: None,
                             file: Some((loaded.path.clone(), loaded.fingerprint)),
                             recovery: None,
+                            dirty_since: None,
+                            auto_save_attempted: None,
                         };
                         if reuse {
                             self.tabs[0] = tab;
@@ -563,6 +768,12 @@ impl Editor {
                             self.tabs.push(tab);
                         }
                         self.activate(self.tabs.len() - 1);
+                        if self.opening.is_empty()
+                            && let Some(target) = self.pending_session_active.take()
+                            && let Some(index) = self.by_path(&target)
+                        {
+                            self.activate(index);
+                        }
                         self.notice.clear();
                         self.remember(loaded.path.clone());
                         self.finish_directory_open(ui, &loaded.path);
@@ -590,11 +801,14 @@ impl Editor {
                             tab.doc.mark_saved(revision);
                             tab.name = file_name(&path);
                             tab.file = Some((path.clone(), hash));
+                            tab.dirty_since = None;
+                            tab.auto_save_attempted = None;
                             if let Some((_, last)) = &mut tab.recovery {
                                 *last = u64::MAX;
                             }
                             self.notice = self.locale.format(M::Saved, &[&tab.name]).to_string();
                             self.remember(path);
+                            self.sync_session();
                         }
                     }
                 }
@@ -676,7 +890,7 @@ impl Editor {
         }
         if match target {
             Target::Window => !self.saving.is_empty(),
-            Target::Update => !self.saving.is_empty() || !self.opening.is_empty(),
+            Target::Update | Target::Restart => !self.saving.is_empty() || !self.opening.is_empty(),
             Target::Tab(id) => self.saving.contains_key(&id),
         } {
             return;
@@ -684,17 +898,21 @@ impl Editor {
         let needs_save = self.tabs.iter().find(|t| {
             (match target {
                 Target::Tab(id) => id == t.id,
-                Target::Window | Target::Update => true,
+                Target::Window | Target::Update | Target::Restart => true,
             }) && t.doc.dirty()
                 && !self.discarded.contains(&(t.id, t.doc.revision()))
         });
         let Some(tab) = needs_save else {
             self.cancel_close();
             match target {
-                Target::Window | Target::Update => {
+                Target::Window | Target::Update | Target::Restart => {
                     if target == Target::Update && !self.install_update(ui) {
                         return;
                     }
+                    if target == Target::Restart && !self.prepare_restart() {
+                        return;
+                    }
+                    self.sync_session();
                     if let Some(mut recovery) = self.recovery.take() {
                         let waker = ui.waker();
                         for tab in &mut self.tabs {
@@ -891,6 +1109,7 @@ impl Editor {
             Open => self.open_dialog(ui),
             Save | SaveAs => self.request_save(ui, id, cmd == SaveAs),
             Close => self.closing = Some(Target::Tab(id)),
+            Preferences => self.open_preferences(ui),
             Quit => self.closing = Some(Target::Window),
             NextTab | PreviousTab => {
                 let n = self.tabs.len();
@@ -919,9 +1138,15 @@ impl Editor {
                 match cmd {
                     Numbers => self.prefs.numbers = !self.prefs.numbers,
                     Wrap => self.prefs.wrap = !self.prefs.wrap,
-                    ZoomIn => self.prefs.font_size = (self.prefs.font_size + 1).min(32),
-                    ZoomOut => self.prefs.font_size = (self.prefs.font_size - 1).max(10),
-                    _ => self.prefs.font_size = 15,
+                    ZoomIn => {
+                        self.prefs.font_size =
+                            (self.prefs.font_size + 1).min(settings::FONT_SIZE_MAX)
+                    }
+                    ZoomOut => {
+                        self.prefs.font_size =
+                            (self.prefs.font_size - 1).max(settings::FONT_SIZE_MIN)
+                    }
+                    _ => self.prefs.font_size = settings::FONT_SIZE_DEFAULT,
                 }
                 tab.view.reveal = true;
                 self.persist_prefs();

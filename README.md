@@ -79,13 +79,22 @@ open target/macos/JoyText.app
 - 自动识别 UTF-8、UTF-8 BOM、带 BOM 的 UTF-16 LE/BE 和可无损往返的 GB18030。混合行尾及末尾空行按原样读写，也可以从“格式”菜单统一换行和转换编码。
 - 保存使用同目录临时文件和原子替换。磁盘内容发生变化时，编辑器保留本地编辑并提示另存。保存期间继续输入的内容会保持未保存状态。
 - 崩溃重启后自动打开已经写入恢复副本的未保存文档，包括未命名标签。恢复的内容仍需保存。保存或确认放弃后清理对应副本。
-- 支持折行、行号、字号、制表宽度、浅色和深色外观。
+- 支持折行、行号、字体类型与自定义字体、字号与字重、行距与段距、制表宽度、浅色和深色外观。
+
+## 系统偏好设置
+
+通过菜单栏“文件 → 系统偏好设置…”（快捷键 `Mod+,`）或右上角设置按钮打开，提供四个分类标签：
+
+- **常规**：界面语言（跟随系统或 8 种内置语言）、浅色/深色/跟随系统外观、显示行号、自动折行、制表宽度。
+- **字体与排版**：系统等宽 / 无衬线 / 衬线或自定义系统字体与本地字体文件（`.ttf` / `.otf` / `.ttc` / `.otc`）、字号（10–36 px）、字重（300–700）、行距（1.00–3.00 倍）与段距（0–48 px）。
+- **快捷键**：按命令或快捷键搜索，支持按键录制与手动输入、冲突自动重分配提示、单条清除/恢复默认以及一键重置全部快捷键；修改即时生效并同步保存到 `keymap.conf`。
+- **保存与恢复**：已命名文件自动保存及间隔、保存时清除行尾空白、保存时确保末尾换行、新建文档默认编码与默认行尾、崩溃恢复开关、启动时恢复上次打开的文件、打开配置目录、清除最近文件与恢复全部默认设置。
 
 ## 语法高亮与界面语言
 
-- 支持 78 种语法模式，涵盖 Rust、Python、JavaScript、TypeScript、JSX、TSX、C、C++、C#、Go、Java、Kotlin、Swift、Ruby、PHP、HTML、CSS、Vue、Svelte、SQL、JSON、TOML、YAML、Markdown 等。可按扩展名或 `Dockerfile`、`Makefile`、`.gitignore`、`.env` 等文件名自动识别。
-- “格式 → 语法高亮 → 选择语法…”可按名称、扩展名或文件名搜索，并为当前标签覆盖自动识别结果。
-- “视图 → 界面语言”提供 English · 简体中文 · 繁體中文 · 日本語 · 한국어 · Français · Deutsch · Español。切换即时生效并写入设置。默认跟随系统，系统语言未覆盖时回退到英语。
+- 支持 144 种语法模式（含纯文本共 145 种），涵盖 Rust、Python、JavaScript、TypeScript、JSX、TSX、C、C++、C#、Go、Java、Kotlin、Swift、Ruby、PHP、HTML、CSS、Vue、Svelte、SQL、JSON、TOML、YAML、Markdown、Elixir、Haskell、Scala、OCaml、Zig、Nix、Terraform、Protobuf、GraphQL、LaTeX、PowerShell、Verilog、VHDL、GLSL 等。可按扩展名或 `Dockerfile`、`Makefile`、`.gitignore`、`.env` 等文件名自动识别。
+- “格式 → 语法高亮”通过多级子菜单展示全部语言与格式：顶层提供自动识别、纯文本、Markdown 与“选择语法…”搜索面板，下方按“常用语言与格式”及 8 个字母分组（`A – B` 至 `T – Z`）完整列出全部模式。
+- “视图 → 界面语言”与“系统偏好设置 → 常规”提供 English · 简体中文 · 繁體中文 · 日本語 · 한국어 · Français · Deutsch · Español。切换即时生效并写入设置。默认跟随系统，系统语言未覆盖时回退到英语。
 
 ## Markdown 与帮助
 
@@ -100,7 +109,7 @@ Mod 在 Windows 和 Linux 上为 Ctrl，在 macOS 上为 Command。
 | 操作 | 快捷键 |
 | --- | --- |
 | 新建、打开、保存、另存为 | Mod+N、Mod+O、Mod+S、Mod+Shift+S |
-| 关闭标签、退出 | Mod+W、Mod+Q |
+| 关闭标签、系统偏好设置、退出 | Mod+W、Mod+,、Mod+Q |
 | 下一个标签、上一个标签 | macOS 用 ⌘+]、⌘+[。Windows 和 Linux 用 Ctrl+Tab、Ctrl+Shift+Tab |
 | 撤销、重做 | Mod+Z、Mod+Shift+Z |
 | 查找、替换、下一个、上一个 | Mod+F、Mod+H、F3、Shift+F3 |
@@ -117,7 +126,7 @@ Mod 在 Windows 和 Linux 上为 Ctrl，在 macOS 上为 Command。
 
 设置位于 Windows 的 `%APPDATA%\joytext`、macOS 的 `~/Library/Application Support/joytext`、Linux 的 `$XDG_CONFIG_HOME/joytext`（通常是 `~/.config/joytext`）。环境变量 `JOYTEXT_CONFIG_DIR` 可为便携使用或测试指定独立目录。
 
-`settings.json` 保存视图偏好和最近文件。在同目录新建 `keymap.conf` 并重启，即可覆盖命令快捷键。例如用以下一行绑定查找。
+`settings.json` 保存系统偏好、最近文件与会话恢复列表。快捷键可在“系统偏好设置 → 快捷键”中直接修改并即时生效（自动写入同目录 `keymap.conf`），也可以手动编辑 `keymap.conf` 覆盖命令快捷键。例如用以下一行绑定查找。
 
 ```ini
 search.find = mod-k

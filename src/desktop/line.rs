@@ -148,8 +148,13 @@ pub(super) struct BidiRow<'a> {
 }
 
 impl<'a> BidiRow<'a> {
+    #[cfg(test)]
     pub(super) fn new(line: &'a Line, part: usize) -> Option<Self> {
-        if !line.bidi {
+        Self::shaped(line, part, false)
+    }
+
+    pub(super) fn shaped(line: &'a Line, part: usize, force_shaped: bool) -> Option<Self> {
+        if !line.bidi && !force_shaped {
             return None;
         }
         let segment = line.segment(part);
@@ -190,6 +195,21 @@ impl<'a> BidiRow<'a> {
             self.line.stop(index).byte - self.line.stop(self.segment.start).byte
         } else {
             self.expanded[index - self.segment.start]
+        }
+    }
+
+    pub(super) fn text_byte_for_source(&self, source_byte: usize) -> usize {
+        let start = self.line.stop(self.segment.start).byte;
+        let end = self.line.stop(self.segment.end).byte;
+        let clamped = source_byte.clamp(start, end);
+        if self.expanded.is_empty() {
+            clamped - start
+        } else {
+            let index = self
+                .line
+                .at_byte(clamped)
+                .clamp(self.segment.start, self.segment.end);
+            self.byte_at(index)
         }
     }
 

@@ -755,3 +755,451 @@ fn language_menu_updates_the_live_editor_and_saves_each_selection() {
     assert!(d.app.closing.is_none());
     assert_eq!(d.app.tabs[0].doc.text(), "Unsaved document");
 }
+
+#[test]
+fn preferences_menu_shortcut_and_interface_language_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Desktop::new();
+    d.app.config = Some(dir.path().to_owned());
+
+    d.click("文件");
+    d.click("系统偏好设置…");
+    assert!(
+        d.ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("系统偏好设置") && node.role() == Role::Dialog)
+    );
+    d.click("完成");
+    assert!(
+        d.ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .all(|(_, node)| node.role() != Role::Dialog)
+    );
+
+    d.shortcut("mod-,");
+    d.frame();
+    assert!(
+        d.ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("系统偏好设置") && node.role() == Role::Dialog)
+    );
+
+    // Switch interface language inside Preferences -> General.
+    d.click("界面语言");
+    d.click("English");
+    assert_eq!(d.app.locale, InterfaceLanguage::English);
+    assert_eq!(
+        Settings::read(dir.path()).unwrap().language,
+        InterfaceLanguage::English
+    );
+    assert!(
+        d.ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Preferences") && node.role() == Role::Dialog)
+    );
+    d.click("Done");
+}
+
+#[test]
+fn font_presets_line_spacing_and_paragraph_spacing_affect_layout_and_hit_testing() {
+    use settings::{FontPreset, SERIF_FONT_KIND};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut prefs = Settings {
+        language: InterfaceLanguage::SimplifiedChinese,
+        ..Settings::default()
+    };
+    let (fonts, _) = prefs.build_font_set(InterfaceLanguage::SimplifiedChinese);
+    let mut ctx = Context::new(Theme::light());
+    ctx.set_locale(Locale::zh_cn());
+    ctx.set_keymap(commands::keymap());
+    let mut d = Desktop {
+        app: Editor::new(
+            prefs.clone(),
+            Some(dir.path().to_owned()),
+            vec![],
+            String::new(),
+        ),
+        ctx,
+        screen: Offscreen::with_fonts(860.0, 520.0, 1.0, &fonts).unwrap(),
+    };
+    d.frame();
+    d.frame();
+
+    d.type_text("let alpha = 1;\nlet beta = 2;\nlet gamma = 3;");
+    d.app.tabs[0].language = syntax::by_name("Rust");
+    d.frame();
+
+    let base_line_h = d.app.tabs[0].view.line_height();
+    let base_y0 = d.app.tabs[0].view.visible_row_y(0).unwrap();
+    let base_y1 = d.app.tabs[0].view.visible_row_y(1).unwrap();
+    assert!((base_y1 - base_y0 - base_line_h).abs() < 0.01);
+
+    // Increase line spacing and paragraph spacing.
+    d.app.prefs.line_height = 2.4;
+    d.app.prefs.paragraph_spacing = 18;
+    d.app.prefs.font_size = 20;
+    d.app.prefs.font_weight = 700;
+    d.frame();
+
+    let tall_line_h = d.app.tabs[0].view.line_height();
+    assert!(tall_line_h > base_line_h + 15.0);
+    let y0 = d.app.tabs[0].view.visible_row_y(0).unwrap();
+    let y1 = d.app.tabs[0].view.visible_row_y(1).unwrap();
+    let y2 = d.app.tabs[0].view.visible_row_y(2).unwrap();
+    assert!((y1 - y0 - (tall_line_h + 18.0)).abs() < 0.01);
+    assert!((y2 - y1 - (tall_line_h + 18.0)).abs() < 0.01);
+
+    // Click inside logical line 2 (index 2) and verify hit testing accounts for paragraph spacing.
+    let bounds = d
+        .ctx
+        .accessibility()
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("文本编辑区"))
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    d.ctx.input.pointer = Some((bounds.x0 as f32 + 120.0, bounds.y0 as f32 + y2 + 10.0));
+    d.ctx.input.pressed = true;
+    d.ctx.input.down = true;
+    d.frame();
+    d.ctx.input.down = false;
+    d.ctx.input.released = true;
+    d.frame();
+    let (line, _) = d.app.tabs[0]
+        .doc
+        .line_column(d.app.tabs[0].doc.selection().caret);
+    assert_eq!(line, 2);
+
+    // Wrapped visual rows within the same logical line do NOT add paragraph spacing between them.
+    d.app.prefs.wrap = true;
+    d.app.tabs[0].doc = Document::new(
+        &format!("{}\nnext", "A".repeat(120)),
+        joytext::document::Encoding::Utf8,
+    );
+    d.app.tabs[0].view = View::default();
+    d.frame();
+    let wy0 = d.app.tabs[0].view.visible_row_y(0).unwrap();
+    let wy1 = d.app.tabs[0].view.visible_row_y(1).unwrap();
+    let wy2 = d.app.tabs[0].view.visible_row_y(2).unwrap();
+    assert!((wy1 - wy0 - d.app.tabs[0].view.line_height()).abs() < 0.01);
+    assert!((wy2 - wy1 - (d.app.tabs[0].view.line_height() + 18.0)).abs() < 0.01);
+
+    // Proportional font preset (Sans-Serif & Serif) shapes syntax-highlighted lines cleanly.
+    d.app.prefs.wrap = false;
+    d.app.prefs.font_preset = FontPreset::SansSerif;
+    d.frame();
+    assert!(d.app.tabs[0].view.is_proportional());
+    assert_eq!(d.app.prefs.editor_font(None).kind, cpui::FontKind::Ui);
+
+    d.app.prefs.font_preset = FontPreset::Serif;
+    d.frame();
+    assert_eq!(d.app.prefs.editor_font(None).kind, SERIF_FONT_KIND);
+
+    // Custom font persistence & validation.
+    prefs.font_preset = FontPreset::Custom;
+    prefs.font_family = "DejaVu Sans Mono".into();
+    prefs.line_height = 1.85;
+    prefs.paragraph_spacing = 12;
+    prefs.write(dir.path()).unwrap();
+    let loaded = Settings::read(dir.path()).unwrap();
+    assert_eq!(loaded.font_preset, FontPreset::Custom);
+    assert_eq!(loaded.font_family, "DejaVu Sans Mono");
+    assert!((loaded.line_height - 1.85).abs() < 0.001);
+    assert_eq!(loaded.paragraph_spacing, 12);
+    assert!(loaded.font_restart_needed(None));
+    assert!(!loaded.font_restart_needed(Some("DejaVu Sans Mono")));
+}
+
+#[test]
+fn shortcut_customization_records_handles_conflicts_persists_and_resets() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Desktop::new();
+    d.app.config = Some(dir.path().to_owned());
+
+    d.shortcut("mod-,");
+    d.frame();
+    d.click("快捷键");
+
+    // Start recording Find, press Escape: cancels recording without closing Preferences.
+    d.click("查找…: 设置");
+    assert_eq!(d.app.preferences.recording, Some(Command::Find));
+    d.key(Key::Escape);
+    assert_eq!(d.app.preferences.recording, None);
+    assert!(
+        d.ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("系统偏好设置") && node.role() == Role::Dialog)
+    );
+
+    // Record mod-k for Find.
+    d.click("查找…: 设置");
+    d.shortcut("mod-k");
+    d.frame();
+    assert_eq!(d.app.preferences.recording, None);
+    assert_eq!(
+        d.ctx.keymap().keys(Command::Find).collect::<Vec<_>>(),
+        vec![Shortcut::parse("mod-k").unwrap()]
+    );
+    let conf = fs::read_to_string(dir.path().join("keymap.conf")).unwrap();
+    assert!(conf.contains("search.find = mod-k"), "{conf}");
+
+    // Close Preferences and verify live shortcut mod-k opens Find!
+    d.click("完成");
+    d.shortcut("mod-k");
+    d.frame();
+    assert_eq!(d.app.panel, Some(Panel::Find));
+    d.key(Key::Escape);
+
+    // Reopen Preferences and test conflict reassignment + key swap round-trip.
+    d.shortcut("mod-,");
+    d.frame();
+    d.click("快捷键");
+    d.click("保存: 设置");
+    d.shortcut("mod-k");
+    d.frame();
+    assert_eq!(
+        d.ctx.keymap().keys(Command::Save).collect::<Vec<_>>(),
+        vec![Shortcut::parse("mod-k").unwrap()]
+    );
+    assert_eq!(d.ctx.keymap().keys(Command::Find).count(), 0);
+    assert!(
+        d.ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.role() == Role::Alert
+                && node.value().is_some_and(|v| v.contains("改绑")))
+    );
+
+    // Verify swapped keymap serializes and reloads with zero warnings.
+    let (swapped, _) = commands::keymap().with_overrides::<Command>(
+        "search.find =\nsearch.replace =\nsearch.find = mod-h\nsearch.replace = mod-f\n",
+    );
+    let serialized = commands::serialize_overrides(&swapped);
+    let (reloaded, warnings) = commands::keymap().with_overrides::<Command>(&serialized);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        reloaded.keys(Command::Find).collect::<Vec<_>>(),
+        vec![Shortcut::parse("mod-h").unwrap()]
+    );
+    assert_eq!(
+        reloaded.keys(Command::Replace).collect::<Vec<_>>(),
+        vec![Shortcut::parse("mod-f").unwrap()]
+    );
+
+    // Reset all shortcuts restores defaults and removes keymap.conf.
+    d.click("恢复全部默认快捷键");
+    assert_eq!(
+        d.ctx.keymap().keys(Command::Find).collect::<Vec<_>>(),
+        vec![Shortcut::parse("mod-f").unwrap()]
+    );
+    assert_eq!(
+        d.ctx.keymap().keys(Command::Save).collect::<Vec<_>>(),
+        vec![Shortcut::parse("mod-s").unwrap()]
+    );
+    assert!(!dir.path().join("keymap.conf").exists());
+}
+
+#[test]
+fn save_and_restore_preferences_handle_formatting_defaults_autosave_recovery_and_reset() {
+    use joytext::document::{Encoding, Eol};
+    use settings::DefaultEol;
+
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config");
+    let file_a = temp.path().join("alpha.txt");
+    let file_b = temp.path().join("beta.txt");
+    fs::write(&file_a, "line1   \nline2").unwrap();
+    fs::write(&file_b, "second file\n").unwrap();
+
+    let mut d = Desktop::new();
+    d.app.config = Some(config.clone());
+    d.app.restore_recovery();
+
+    // Open Preferences -> Save & Restore and enable formatting & defaults.
+    d.shortcut("mod-,");
+    d.frame();
+    d.click("保存与恢复");
+    d.click("保存时清除行尾空白");
+    d.click("保存时确保末尾换行");
+    d.click("新建文档默认编码");
+    d.click("UTF-8 BOM");
+    d.click("新建文档默认行尾");
+    d.click("LF");
+    d.click("启动时恢复上次打开的文件");
+    d.click("完成");
+
+    // New tabs respect configured default encoding and EOL.
+    d.shortcut("mod-n");
+    d.frame();
+    assert_eq!(d.app.tabs[d.app.active].doc.encoding(), Encoding::Utf8Bom);
+    assert_eq!(d.app.tabs[d.app.active].doc.eol(), Eol::Lf);
+    assert!(!d.app.tabs[d.app.active].doc.dirty());
+    d.shortcut("mod-w");
+    d.frame();
+
+    // Explicit save applies trim_trailing_on_save & insert_final_newline.
+    d.app.initial.push(file_a.clone());
+    d.app.initial.push(file_b.clone());
+    d.frame();
+    d.drain();
+    d.app.activate(0);
+    d.frame();
+    d.shortcut("mod-s");
+    d.drain();
+    assert_eq!(fs::read_to_string(&file_a).unwrap(), "line1\nline2\n");
+
+    // Verify session files & active tab persisted to settings.json.
+    let saved_prefs = Settings::read(&config).unwrap();
+    assert!(saved_prefs.restore_session);
+    assert_eq!(saved_prefs.default_encoding, Encoding::Utf8Bom);
+    assert_eq!(saved_prefs.default_eol, DefaultEol::Lf);
+    assert_eq!(saved_prefs.session_files.len(), 2);
+    assert_eq!(saved_prefs.session_active, 0);
+
+    // Auto-save writes dirty named file once interval elapses.
+    d.app.prefs.auto_save = true;
+    d.app.prefs.auto_save_interval = 1;
+    d.app.tabs[0].doc.insert("auto ");
+    d.frame();
+    assert!(d.app.tabs[0].doc.dirty());
+    std::thread::sleep(Duration::from_millis(1050));
+    d.frame();
+    d.drain();
+    assert!(!d.app.tabs[0].doc.dirty());
+    assert!(fs::read_to_string(&file_a).unwrap().starts_with("auto "));
+
+    // Disabling crash recovery drops active recovery writer and cleans up.
+    d.shortcut("mod-,");
+    d.frame();
+    d.click("保存与恢复");
+    d.click("启用崩溃恢复（自动备份未保存草稿）");
+    assert!(!d.app.prefs.crash_recovery);
+    assert!(d.app.recovery.is_none());
+
+    // Clear recent & reset all preferences.
+    assert!(!d.app.prefs.recent.is_empty());
+    d.click("清除最近文件");
+    assert!(d.app.prefs.recent.is_empty());
+    d.click("恢复全部默认设置");
+    assert!(d.app.prefs.crash_recovery);
+    assert!(!d.app.prefs.auto_save);
+    assert!(!d.app.prefs.trim_trailing_on_save);
+    assert!(!d.app.prefs.restore_session);
+    assert_eq!(d.app.prefs.default_encoding, Encoding::Utf8);
+    assert_eq!(d.app.prefs.default_eol, DefaultEol::System);
+}
+
+#[test]
+fn syntax_menu_displays_common_and_alphabetical_submenus_for_languages() {
+    let mut d = Desktop::new();
+
+    d.click("格式");
+    d.click("语法高亮");
+    d.click("常用语言与格式");
+    d.click("Rust");
+    assert_eq!(d.app.tabs[0].language().name, "Rust");
+    d.key(Key::Escape);
+    d.key(Key::Escape);
+    d.key(Key::Escape);
+
+    d.click("格式");
+    d.click("语法高亮");
+    d.click("M – P");
+    d.click("Python");
+    assert_eq!(d.app.tabs[0].language().name, "Python");
+    d.key(Key::Escape);
+    d.key(Key::Escape);
+    d.key(Key::Escape);
+
+    d.click("格式");
+    d.click("语法高亮");
+    d.click("T – Z");
+    d.click("WGSL");
+    assert_eq!(d.app.tabs[0].language().name, "WGSL");
+}
+
+#[test]
+fn startup_restores_session_and_custom_font_and_typography_ui_validates_fonts() {
+    use settings::FontPreset;
+
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config");
+    let file_a = temp.path().join("first.rs");
+    let file_b = temp.path().join("second.md");
+    fs::write(&file_a, "fn main() {}\n").unwrap();
+    fs::write(&file_b, "# Hello\n").unwrap();
+
+    let saved = Settings {
+        language: InterfaceLanguage::SimplifiedChinese,
+        font_preset: FontPreset::Custom,
+        font_family: "DejaVu Sans Mono".into(),
+        restore_session: true,
+        session_files: vec![file_a.clone(), file_b.clone()],
+        session_active: 0,
+        ..Settings::default()
+    };
+    saved.write(&config).unwrap();
+
+    let (app, options) = Editor::startup_with_dir(Some(config.clone()), vec![]);
+    assert_eq!(app.loaded_custom_font.as_deref(), Some("DejaVu Sans Mono"));
+    let mut ctx = Context::new(Theme::light());
+    ctx.set_locale(options.locale);
+    ctx.set_keymap(options.keymap);
+    let mut d = Desktop {
+        app,
+        ctx,
+        screen: Offscreen::with_fonts(960.0, 620.0, 1.0, &options.fonts).unwrap(),
+    };
+    d.frame();
+    d.drain();
+    assert_eq!(d.app.tabs.len(), 2);
+    assert_eq!(d.app.active, 0);
+    assert_eq!(d.app.tabs[0].name, "first.rs");
+    assert_eq!(Settings::read(&config).unwrap().session_files.len(), 2);
+
+    // Open Preferences -> Font & Spacing and validate invalid vs valid custom font.
+    d.shortcut("mod-,");
+    d.frame();
+    d.click("字体与排版");
+    d.app.preferences.custom_font_draft = "NonExistentJoyTextFont999".into();
+    d.frame();
+    d.click("应用");
+    assert!(
+        d.ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.role() == Role::Alert
+                && node.value().is_some_and(|v| v.contains("未找到字体")))
+    );
+    d.app.preferences.custom_font_draft = "DejaVu Sans Mono".into();
+    d.frame();
+    d.click("应用");
+    assert!(
+        d.ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.role() == Role::Alert
+                && node.value().is_some_and(|v| v.contains("字体已生效")))
+    );
+    d.click("恢复默认字体与间距");
+    assert_eq!(d.app.prefs.font_preset, FontPreset::Monospace);
+    assert_eq!(d.app.prefs.font_size, settings::FONT_SIZE_DEFAULT);
+    assert!((d.app.prefs.line_height - settings::LINE_HEIGHT_DEFAULT).abs() < 0.001);
+    assert_eq!(d.app.prefs.paragraph_spacing, 0);
+}
