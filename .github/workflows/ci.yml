@@ -48,7 +48,16 @@ jobs:
         run: |
           cargo build --locked --release --target ${{ matrix.target }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Compress-Archive -Path target/${{ matrix.target }}/release/joytext.exe,packaging/THIRD-PARTY-NOTICES.md -DestinationPath JoyText-windows-${{ matrix.arch }}.zip
+          $exe = (Resolve-Path -LiteralPath 'target/${{ matrix.target }}/release/joytext.exe').Path
+          Add-Type -Namespace JoyText -Name Shell -MemberDefinition @'
+          [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+          public static extern uint ExtractIconExW(string file, int index, IntPtr large, IntPtr small, uint count);
+          '@
+          $iconCount = [JoyText.Shell]::ExtractIconExW($exe, -1, [IntPtr]::Zero, [IntPtr]::Zero, 0)
+          if ($iconCount -eq 0 -or $iconCount -eq [uint32]::MaxValue) {
+            throw "Windows could not read an embedded icon from $exe"
+          }
+          Compress-Archive -Path $exe,packaging/THIRD-PARTY-NOTICES.md -DestinationPath JoyText-windows-${{ matrix.arch }}.zip
       - name: Build, verify and archive macOS
         if: runner.os == 'macOS'
         run: |
