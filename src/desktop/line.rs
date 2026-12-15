@@ -235,7 +235,7 @@ mod tests {
 
     #[test]
     fn mixed_direction_rows_share_shaping_with_hit_testing_and_selection() {
-        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        let fonts = FontSystem::new(&crate::desktop::settings::start_fonts()).unwrap();
         let font = Font::mono(15.0);
         let text = "abc\tשלום العربية e\u{301} 中👩‍🚀 xyz";
         let line = Line::new(text.into(), vec![], 8, 0);

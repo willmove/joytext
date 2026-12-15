@@ -158,6 +158,11 @@ impl Editor {
             Err(FontError::NotFound) => {
                 self.preferences.font_feedback = Some(FontFeedback::NotFound(input));
             }
+            // No system font opened at startup: by name they answer with files that cannot be
+            // opened either, so a name is as good as absent. A file path still works.
+            Err(_) if self.reserve_fonts && !std::path::Path::new(&input).is_file() => {
+                self.preferences.font_feedback = Some(FontFeedback::NotFound(input));
+            }
             Err(_) => {
                 self.preferences.font_feedback = Some(FontFeedback::Unsupported(input));
             }

@@ -200,6 +200,11 @@ impl Prepared {
     }
 }
 
+/// Starts this installation again, for a restart that is not an update.
+pub(crate) fn relaunch() -> io::Result<Command> {
+    platform::relaunch()
+}
+
 fn fingerprint(path: &Path) -> io::Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
     io::copy(&mut File::open(path)?, &mut hasher)?;

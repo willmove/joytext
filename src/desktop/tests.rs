@@ -26,7 +26,7 @@ impl Desktop {
                 String::new(),
             ),
             ctx,
-            screen: Offscreen::new(860.0, 520.0, 1.0).unwrap(),
+            screen: Offscreen::with_fonts(860.0, 520.0, 1.0, &settings::start_fonts()).unwrap(),
         };
         desktop.frame();
         desktop.frame();
@@ -307,6 +307,59 @@ fn dialog_io_uses_document_id_and_written_revision() {
 }
 
 #[test]
+fn files_and_recovery_copies_survive_without_worker_threads() {
+    use joytext::document::{Encoding, Eol};
+    use std::sync::atomic::AtomicUsize;
+
+    // A system out of threads runs each job on the caller instead: nothing is lost but the wait.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inline.txt");
+    let woken = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&woken);
+    let waker = cpui::Waker::new(move || {
+        count.fetch_add(1, Ordering::Relaxed);
+    });
+    let mut d = Desktop::new();
+    for slot in [
+        &mut d.app.worker,
+        &mut d.app.search_worker,
+        &mut d.app.directory_worker,
+    ] {
+        *slot = Some(Worker::inline(waker.clone()));
+    }
+    d.type_text("同步完成");
+    let dialog = d.shortcut("mod-shift-s").file_dialog.unwrap().0;
+    d.ctx.input.file_dialog = Some((dialog, vec![path.clone()]));
+    d.frame();
+    d.drain();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "同步完成");
+    assert!(d.app.saving.is_empty());
+    assert!(woken.load(Ordering::Relaxed) > 0);
+    d.app.blank();
+    d.ctx.input.dropped.push(path.clone());
+    d.frame();
+    d.drain();
+    assert_eq!(d.app.tabs[d.app.active].doc.text(), "同步完成");
+
+    // So does the writer of recovery copies.
+    let (mut recovery, _, _) = recovery::Recovery::open(dir.path()).unwrap();
+    let copy = recovery.allocate();
+    let draft = |name: &str| recovery::Draft {
+        name: name.into(),
+        original: None,
+        snapshot: Document::blank(Encoding::Utf8, Eol::Lf).snapshot(),
+    };
+    recovery.write_now(copy.clone(), Some(draft("inline.txt")));
+    assert!(copy.is_file());
+    assert!(recovery.error().is_none());
+    recovery.write_now(
+        dir.path().join("missing").join("copy.json"),
+        Some(draft("unwritable")),
+    );
+    assert!(recovery.error().is_some());
+}
+
+#[test]
 fn wrapping_and_cell_positions_share_grapheme_boundaries() {
     let line = line::Line::new("汉\te\u{301}👩‍🚀x".into(), vec![], 4, 5);
     assert_eq!(line.parts(), 2);
@@ -359,7 +412,7 @@ fn update_restart_can_be_cancelled_with_dirty_tabs() {
 #[test]
 fn clipboard_indentation_and_pointer_work_in_a_small_window() {
     let mut d = Desktop::new();
-    d.screen = Offscreen::new(560.0, 360.0, 1.0).unwrap();
+    d.screen = Offscreen::with_fonts(560.0, 360.0, 1.0, &settings::start_fonts()).unwrap();
     d.frame();
     d.frame();
     d.type_text("汉");
@@ -490,10 +543,7 @@ fn large_background_replace_and_stale_completion() {
         updated: Some(ropey::Rope::new()),
     };
     done.send(completion).unwrap();
-    d.app.search_worker = Some(Worker {
-        send: std::sync::mpsc::channel().0,
-        results,
-    });
+    d.app.search_worker = Some(Worker::scripted(results));
     d.frame();
     assert!(
         d.app.tabs[0]
@@ -667,7 +717,7 @@ fn pointer_adds_a_caret_at_the_visual_position_in_bidi_text() {
     d.type_text(raw);
     d.app.tabs[0].doc.select(0, 0);
 
-    let fonts = cpui::FontSystem::new(&cpui::FontSet::default()).unwrap();
+    let fonts = cpui::FontSystem::new(&settings::start_fonts()).unwrap();
     let font = cpui::Font::mono(f32::from(d.app.prefs.font_size));
     let byte = "Latin של".len();
     let x = fonts.caret_x(font, raw, cpui::TextDirection::Ltr, byte);
@@ -817,7 +867,7 @@ fn font_presets_line_spacing_and_paragraph_spacing_affect_layout_and_hit_testing
         language: InterfaceLanguage::SimplifiedChinese,
         ..Settings::default()
     };
-    let (fonts, _) = prefs.build_font_set(InterfaceLanguage::SimplifiedChinese);
+    let (fonts, _, _) = prefs.startup_font_set(InterfaceLanguage::SimplifiedChinese);
     let mut ctx = Context::new(Theme::light());
     ctx.set_locale(Locale::zh_cn());
     ctx.set_keymap(commands::keymap());
@@ -1143,10 +1193,13 @@ fn startup_restores_session_and_custom_font_and_typography_ui_validates_fonts() 
     fs::write(&file_a, "fn main() {}\n").unwrap();
     fs::write(&file_b, "# Hello\n").unwrap();
 
-    let sample_font = settings::discover_installed_fonts()
-        .into_iter()
-        .next()
-        .expect("at least one candidate font must be installed");
+    // A font file of JoyText's own: the machine's fonts need not be named or open at all.
+    let Some(cpui::FontSpec::Bytes(font)) = settings::reserve_fonts(true).pop() else {
+        unreachable!("the reserve fonts end with the bundled font");
+    };
+    let font_file = temp.path().join("custom-font.ttf");
+    fs::write(&font_file, font).unwrap();
+    let sample_font = font_file.to_string_lossy().into_owned();
 
     let saved = Settings {
         language: InterfaceLanguage::SimplifiedChinese,
@@ -1211,4 +1264,68 @@ fn startup_restores_session_and_custom_font_and_typography_ui_validates_fonts() 
     assert_eq!(d.app.prefs.font_size, settings::FONT_SIZE_DEFAULT);
     assert!((d.app.prefs.line_height - settings::LINE_HEIGHT_DEFAULT).abs() < 0.001);
     assert_eq!(d.app.prefs.paragraph_spacing, 0);
+}
+
+#[test]
+fn reserve_fonts_open_without_the_system_and_stay_short_enough() {
+    use cpui::FontSpec;
+
+    for monospaced in [true, false] {
+        let specs = settings::reserve_fonts(monospaced);
+        // CPUI reads the first 16 of a list, so the bundled font has to be among them.
+        assert!(specs.len() <= 16, "{monospaced}: {}", specs.len());
+        let Some(FontSpec::Bytes(font)) = specs.last() else {
+            panic!("the bundled font comes last");
+        };
+        assert!(FontSpec::Bytes(font).check().is_ok());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn startup_falls_back_to_reserve_fonts_without_system_fonts() {
+    // Fontconfig is configured once per process: the test runs itself again with a
+    // configuration that lists no font at all.
+    const CHILD: &str = "JOYTEXT_TEST_WITHOUT_FONTS";
+    if let Some(file) = std::env::var_os(CHILD) {
+        assert_eq!(
+            std::env::var_os("FONTCONFIG_FILE").as_deref(),
+            Some(file.as_os_str())
+        );
+        assert!(
+            cpui::Offscreen::with_fonts(80.0, 60.0, 1.0, &cpui::FontSet::default()).is_err(),
+            "fontconfig still offers a font"
+        );
+        let (app, options) = Editor::startup_with_dir(None, vec![]);
+        assert!(settings::fonts_open(&options.fonts), "{}", app.notice);
+        let notice = app.notice.clone();
+        assert!(
+            notice.starts_with(app.locale.text(M::ReserveFont)),
+            "{notice}"
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("fonts.conf");
+    fs::write(
+        &file,
+        r#"<fontconfig><selectfont><rejectfont><glob>*</glob></rejectfont></selectfont></fontconfig>"#,
+    )
+    .unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "desktop::tests::startup_falls_back_to_reserve_fonts_without_system_fonts",
+            "--nocapture",
+        ])
+        .env(CHILD, &file)
+        .env("FONTCONFIG_FILE", &file)
+        .env("JOYTEXT_NO_DIALOG", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

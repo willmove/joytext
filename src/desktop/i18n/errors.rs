@@ -20,6 +20,19 @@ impl InterfaceLanguage {
             Some(StorageError::MissingParent) => M::MissingParent,
             Some(StorageError::ReadOnlyFile) => M::ReadOnlyFile,
             Some(StorageError::ExternalChange) => M::ExternalChange,
+            Some(StorageError::NotRegularFile) => M::NotRegularFile,
+            Some(StorageError::TooLarge) => {
+                return Cow::Owned(
+                    self.format(
+                        M::FileTooLarge,
+                        &[&joytext::storage::size_label(
+                            joytext::storage::MAX_FILE_BYTES,
+                        )],
+                    )
+                    .to_string(),
+                );
+            }
+            Some(StorageError::OutOfMemory) => M::OutOfMemory,
             None => return Cow::Owned(error.to_string()),
         };
         Cow::Borrowed(self.text(message))

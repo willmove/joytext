@@ -37,6 +37,12 @@ glibc 包构建使用 `curl`、`file`、`jq`、`desktop-file-utils` 和 `dpkg-de
 | 快捷键 | 修改快捷键并重启 | 使用持久化设置，配置错误有反馈 |
 | 崩溃恢复 | 命名及未命名标签有未保存内容时强制中断，重启后保存、另存或放弃 | 恢复副本保留文本与格式，外部改写受保护，已落盘或主动放弃的副本被清理 |
 | 目录内搜索 | 递归搜索并筛选文件，取消扫描，点开命中后移动或删除原匹配 | 目录和筛选范围正确，取消后不显示旧结果，跳转时重新核对缓冲区 |
+| 系统字体 | Fontconfig 对任何请求都返回渲染器无法解析的字体，或系统没有安装字体 | 启动时改用常见字体文件，最后用内置字体；窗口照常打开并在状态栏提示 |
+| 显示服务器 | `WAYLAND_DISPLAY` 指向已退出的合成器；只有失效的 `DISPLAY`，而会话的 Wayland 套接字可用 | 经另一台服务器重新启动一次并记下首次失败，不反复切换 |
+| 启动失败 | 没有图形会话，或切换后仍无法创建窗口 | 退出码为 1，原因写入 `error.log`；终端里打印到标准错误，桌面上弹出对话框 |
+| 崩溃 | 主线程和后台线程 panic | 原因和位置写入 `error.log`，主线程上的 panic 在结束前显示原因 |
+| 后台线程 | 系统拒绝创建线程 | 打开、保存和恢复副本在界面线程完成，内容不丢失 |
+| 大文件 | 打开目录、超过大小上限的文件，内存不足 | 给出具体错误，不读入整个文件，程序继续运行 |
 
 ## 原生平台验收
 
@@ -179,3 +185,40 @@ cargo test --locked --release --bin joytext long_line_latency -- --ignored --noc
 | 双向混排日志 | 17,080 | 开 | 0.55 ms | 0.45 ms |
 
 同轮的 34,450,000 字节多行视口基准在 240 次随机定位、输入和呈现中，中位耗时为 0.251 ms，P95 为 0.270 ms。
+
+## 2026-12-15 验证记录
+
+### 稳健启动
+
+本机为 Ubuntu 24.04.5 x86_64，GNOME X11 会话，Rust 1.99.1，CPUI 0.2.0。安装 0.3.0 的 `.deb` 后从应用菜单启动没有任何反应，进程以退出码 1 结束。
+
+问题出在当前用户的 Fontconfig 缓存。`~/.cache/fontconfig` 里一个格式 12 的缓存文件含 16 条没有名字的 `.woff2` 记录，`FcFontMatch` 对任何请求都返回其中的 `JetBrainsMono-Bold.woff2`。系统的 Fontconfig 2.15.0 只写格式 9，`fc-cache` 又认为这份缓存仍然有效。CPUI 的渲染器无法解析 WOFF2，跳过全部字体后窗口创建失败。验证期间没有改动这份缓存，`fc-cache -f` 可以重建它。
+
+新增回归分为两部分。字体回退：
+
+- `reserve_fonts_open_without_the_system_and_stay_short_enough` 确认备用列表不超过 16 项，CPUI 只读取列表的前 16 项，内置字体排在最后并且可以打开。
+- Linux 下 `startup_falls_back_to_reserve_fonts_without_system_fonts` 在子进程里用拒绝全部字体的 Fontconfig 配置启动，确认默认字体集打不开，启动流程得到的字体集可以打开，并带有提示。
+- `files_and_recovery_copies_survive_without_worker_threads` 在没有工作线程时打开、保存文件并写出恢复副本。
+- 核心用例 `opening_refuses_folders_and_files_past_the_limit` 覆盖目录、恰好等于上限的内容和超出上限一个字节的内容。
+
+显示服务器与故障记录：
+
+- `another_server_is_named_only_where_it_can_answer` 和 `switching_names_the_other_server_only` 确认何时选择另一台服务器，以及切换只改动对应的三个环境变量。
+- `report` 的 8 项用例覆盖 UTC 公历时间戳、日志超过 16 KiB 时淘汰最旧记录、配置目录不可写时不留下报告、终端和没有显示时不弹对话框、zenity 收到完整文本、工具失败后换用下一个、卡住的工具被终止，以及子进程中的 panic 被记录。
+
+桌面离屏用例统一用 `settings::start_fonts()` 取字体。它与启动走同一条预检路径，所以在字体缓存损坏的主机上也能通过。以上用例在本机真实的损坏缓存和临时的干净缓存下各运行一遍：二进制目标 42 项通过、2 项默认忽略，库目标 1 项，核心 16 项。
+
+实机记录，均使用独立的 `JOYTEXT_CONFIG_DIR`。
+
+| 场景 | 实测结果 |
+| --- | --- |
+| 损坏的字体缓存 | 已安装的 0.3.0 退出码为 1，没有窗口。新发布程序约 195 ms 打开窗口并正常绘制文字，状态栏显示 "No system font could be opened. JoyText is using a reserve font." |
+| `WAYLAND_DISPLAY` 指向不存在的合成器，`DISPLAY` 可用 | 第一个进程在 `error.log` 记下 "could not start here; starting again through X11 after: … Could not find wayland compositor"，重新启动的进程打开 X11 窗口 |
+| 移除 `DISPLAY` 和 `WAYLAND_*` | 退出码为 1。标准错误写出 winit 的原因和 "JoyText needs a graphical session…"，`error.log` 保存 UTC 时间、版本、平台与环境变量 |
+| 已切换一次后仍然失败 | 不再切换，`error.log` 只有一条记录，退出码为 1 |
+| 非终端启动且 `DISPLAY` 可用 | 拉起 `/usr/bin/zenity --error --title=JoyText --text=…`，参数含完整原因和 `error.log` 的路径。该工具被信号结束后转用 xmessage，对应的回归是 `a_tool_that_ends_without_showing_the_dialog_gives_way_to_the_next` |
+| 字体预检的开销 | 在没有显示的环境里比较两个发布程序从启动到退出的时间，7 次取中位数。损坏缓存下旧版 6 ms、新版 25 ms，干净缓存下旧版 5 ms、新版 24 ms，预检约多 20 ms |
+
+在 Linux 主机上另做了交叉类型检查，即 `cargo clippy --locked --all-targets --target <目标> -- -D warnings`，目标为 `x86_64-pc-windows-msvc`、`i686-pc-windows-msvc` 和 `aarch64-apple-darwin`，全部通过。`ring`、`onig_sys` 的 C 代码和 Windows 资源由只返回成功的替身工具顶替，也不做链接，所以这只说明 Rust 代码在这些目标上能通过类型检查和 Clippy。首轮检查发现两处会让 CI 失败的问题，均已修正：非 Linux 目标上 `Server` 的两个变体从未构造；Windows 对话框对 `str` 调用了属于 `OsStr` 的 `encode_wide`。Windows ARM64 和 Intel macOS 没有单独检查。
+
+以下部分只经过代码检查，没有在真实平台触发：Windows 的 `MessageBoxW` 和 macOS 的 `osascript` 对话框，AppImage 在切换显示服务器后从镜像文件重新启动，以及屏幕上的 panic 对话框——自动化只核对 `error.log` 中的记录。

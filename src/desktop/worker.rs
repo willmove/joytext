@@ -92,92 +92,150 @@ pub enum Completion {
         outcome: DirectoryOutcome,
     },
 }
+/// Where jobs go: a thread of their own, or the caller's when the system refuses a new one, so
+/// that files still open and save.
+enum Jobs {
+    Thread(Sender<Job>),
+    Inline {
+        done: Sender<Completion>,
+        waker: Waker,
+    },
+}
+
 pub struct Worker {
-    pub send: Sender<Job>,
+    jobs: Jobs,
     pub results: Receiver<Completion>,
 }
 impl Worker {
     pub fn start(waker: Waker) -> Self {
         let (send, jobs) = mpsc::channel();
         let (done, results) = mpsc::channel();
-        std::thread::spawn(move || {
-            for job in jobs {
-                let outcome = match job {
-                    Job::Open(path) => {
-                        let result = storage::load(&path).map(Box::new);
-                        Completion::Opened(path, result)
+        let running = std::thread::Builder::new()
+            .name("joytext-io".into())
+            .spawn({
+                let waker = waker.clone();
+                let done = done.clone();
+                move || {
+                    for job in jobs {
+                        // A dropped receiver ends the app's interest in the results.
+                        if perform(job).is_some_and(|outcome| done.send(outcome).is_err()) {
+                            break;
+                        }
+                        waker.wake();
                     }
-                    Job::Save {
-                        id,
-                        path,
-                        expected,
-                        snapshot,
-                    } => {
-                        let result = storage::save(&path, expected, &snapshot);
-                        Completion::Saved {
-                            id,
-                            path,
-                            revision: snapshot.revision,
-                            result,
-                        }
-                    }
-                    Job::Search(mut task) => {
-                        let stale = || task.serial != task.generation.load(Ordering::Relaxed);
-                        if stale() {
-                            continue;
-                        }
-                        let result = match task.cached.take() {
-                            Some(cached) => Ok(cached),
-                            None => Matches::from_rope(&task.snapshot.text, &task.query, stale)
-                                .map(Arc::new),
-                        };
-                        if stale() {
-                            continue;
-                        }
-                        let updated = if task.op == SearchOp::ReplaceAll {
-                            result
-                                .as_ref()
-                                .ok()
-                                .and_then(|m| m.replaced_text(task.snapshot.eol, &task.replacement))
-                        } else {
-                            None
-                        };
-                        Completion::Searched {
-                            task,
-                            result,
-                            updated,
-                        }
-                    }
-                    Job::Directory(task) => {
-                        let cancelled = || task.serial != task.generation.load(Ordering::Relaxed);
-                        if cancelled() {
-                            continue;
-                        }
-                        let outcome = match task.action {
-                            DirectoryAction::Scan { root, filter } => DirectoryOutcome::Scan(
-                                directory::scan(&root, &task.query, &filter, cancelled),
-                            ),
-                            DirectoryAction::Jump { id, snapshot, hit } => DirectoryOutcome::Jump {
-                                id,
-                                revision: snapshot.revision,
-                                result: hit.revalidate(&snapshot.text, &task.query, cancelled),
-                            },
-                        };
-                        if cancelled() {
-                            continue;
-                        }
-                        Completion::Directory {
-                            serial: task.serial,
-                            outcome,
-                        }
-                    }
-                };
-                if done.send(outcome).is_err() {
-                    break;
+                }
+            });
+        Self {
+            results,
+            jobs: running.map_or(Jobs::Inline { done, waker }, |_| Jobs::Thread(send)),
+        }
+    }
+
+    /// Queues `job`, or runs it to its end. `false` when the worker is gone.
+    pub fn submit(&self, job: Job) -> bool {
+        match &self.jobs {
+            Jobs::Thread(send) => send.send(job).is_ok(),
+            Jobs::Inline { done, waker } => {
+                // Nothing answers while the caller waits, so the outcome is final.
+                if let Some(outcome) = perform(job) {
+                    let _ = done.send(outcome);
                 }
                 waker.wake();
+                true
             }
-        });
-        Self { send, results }
+        }
     }
+
+    /// A worker without a thread: each job runs on the caller, to its end, as while the system
+    /// refuses a new thread.
+    #[cfg(test)]
+    pub(super) fn inline(waker: Waker) -> Self {
+        let (done, results) = mpsc::channel();
+        Self {
+            jobs: Jobs::Inline { done, waker },
+            results,
+        }
+    }
+
+    /// A worker that takes no job and delivers what is sent to `results`; for tests.
+    #[cfg(test)]
+    pub(super) fn scripted(results: Receiver<Completion>) -> Self {
+        Self {
+            jobs: Jobs::Thread(mpsc::channel().0),
+            results,
+        }
+    }
+}
+
+/// Runs `job`; `None` for a search that a newer one superseded.
+fn perform(job: Job) -> Option<Completion> {
+    Some(match job {
+        Job::Open(path) => {
+            let result = storage::load(&path).map(Box::new);
+            Completion::Opened(path, result)
+        }
+        Job::Save {
+            id,
+            path,
+            expected,
+            snapshot,
+        } => {
+            let result = storage::save(&path, expected, &snapshot);
+            Completion::Saved {
+                id,
+                path,
+                revision: snapshot.revision,
+                result,
+            }
+        }
+        Job::Search(mut task) => {
+            let stale = || task.serial != task.generation.load(Ordering::Relaxed);
+            if stale() {
+                return None;
+            }
+            let result = match task.cached.take() {
+                Some(cached) => Ok(cached),
+                None => Matches::from_rope(&task.snapshot.text, &task.query, stale).map(Arc::new),
+            };
+            if stale() {
+                return None;
+            }
+            let updated = if task.op == SearchOp::ReplaceAll {
+                result
+                    .as_ref()
+                    .ok()
+                    .and_then(|m| m.replaced_text(task.snapshot.eol, &task.replacement))
+            } else {
+                None
+            };
+            Completion::Searched {
+                task,
+                result,
+                updated,
+            }
+        }
+        Job::Directory(task) => {
+            let cancelled = || task.serial != task.generation.load(Ordering::Relaxed);
+            if cancelled() {
+                return None;
+            }
+            let outcome = match task.action {
+                DirectoryAction::Scan { root, filter } => {
+                    DirectoryOutcome::Scan(directory::scan(&root, &task.query, &filter, cancelled))
+                }
+                DirectoryAction::Jump { id, snapshot, hit } => DirectoryOutcome::Jump {
+                    id,
+                    revision: snapshot.revision,
+                    result: hit.revalidate(&snapshot.text, &task.query, cancelled),
+                },
+            };
+            if cancelled() {
+                return None;
+            }
+            Completion::Directory {
+                serial: task.serial,
+                outcome,
+            }
+        }
+    })
 }

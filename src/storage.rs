@@ -3,7 +3,7 @@ use encoding_rs::{GB18030, UTF_16BE, UTF_16LE};
 use std::{
     borrow::Cow,
     fmt,
-    fs::{self, File},
+    fs::File,
     io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
@@ -54,6 +54,26 @@ pub enum StorageError {
     MissingParent,
     ReadOnlyFile,
     ExternalChange,
+    NotRegularFile,
+    TooLarge,
+    OutOfMemory,
+}
+
+/// The largest file JoyText opens. A document takes a few times its size in memory, so
+/// 32-bit processes, which cannot address 4 GiB, get a quarter of the limit.
+pub const MAX_FILE_BYTES: u64 = if usize::BITS == 32 {
+    256 << 20
+} else {
+    1 << 30
+};
+
+/// A size limit for messages, such as `1 GiB` or `256 MiB`.
+pub fn size_label(bytes: u64) -> String {
+    if bytes.is_multiple_of(1 << 30) {
+        format!("{} GiB", bytes >> 30)
+    } else {
+        format!("{} MiB", bytes >> 20)
+    }
 }
 
 impl fmt::Display for StorageError {
@@ -71,6 +91,9 @@ impl fmt::Display for StorageError {
             Self::MissingParent => "缺少父目录",
             Self::ReadOnlyFile => "目标文件为只读",
             Self::ExternalChange => "磁盘文件已被其他程序修改，请另存为或重新打开",
+            Self::NotRegularFile => "不是普通文件",
+            Self::TooLarge => "文件超出 JoyText 可打开的大小",
+            Self::OutOfMemory => "内存不足，无法打开文件",
         })
     }
 }
@@ -129,13 +152,38 @@ pub fn decode(bytes: &[u8]) -> io::Result<(Cow<'_, str>, Encoding)> {
 
 pub fn load(path: &Path) -> io::Result<Loaded> {
     let path = resolve(path)?;
-    let bytes = fs::read(&path)?;
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        // Windows refuses to open a folder for reading at all.
+        Err(_) if path.is_dir() => return Err(invalid(StorageError::NotRegularFile)),
+        Err(error) => return Err(error),
+    };
+    // Pipes and devices never end, and a folder is not a document.
+    if !file.metadata()?.is_file() {
+        return Err(invalid(StorageError::NotRegularFile));
+    }
+    let bytes = read_within(&file, MAX_FILE_BYTES)?;
     let (text, encoding) = decode(&bytes)?;
     Ok(Loaded {
         document: Document::new(&text, encoding),
         path,
         fingerprint: blake3::hash(&bytes),
     })
+}
+
+/// The bytes of the open `file`, and an error once they pass `limit`, however large the file is
+/// or grows. The room is reserved up front, so that a lack of memory is an error rather than the
+/// end of the process.
+pub fn read_within(file: &File, limit: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(file.metadata()?.len().min(limit) as usize)
+        .map_err(|_| invalid(StorageError::OutOfMemory))?;
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(invalid(StorageError::TooLarge));
+    }
+    Ok(bytes)
 }
 
 pub fn encode(snapshot: &Snapshot, mut write: impl Write) -> io::Result<()> {

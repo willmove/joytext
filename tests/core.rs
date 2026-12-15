@@ -74,6 +74,31 @@ fn file_formats_round_trip_and_conflict() {
 }
 
 #[test]
+fn opening_refuses_folders_and_files_past_the_limit() {
+    use joytext::storage::{StorageError, read_within};
+    fn cause(error: &std::io::Error) -> Option<&StorageError> {
+        error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<StorageError>())
+    }
+    let dir = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        cause(&storage::load(dir.path()).err().unwrap()),
+        Some(StorageError::NotRegularFile)
+    ));
+    let path = dir.path().join("limit.txt");
+    fs::write(&path, b"0123456789").unwrap();
+    // Each reading starts at the first byte, as when a document is opened.
+    let read = |limit| read_within(&fs::File::open(&path).unwrap(), limit);
+    assert_eq!(read(10).unwrap(), b"0123456789");
+    assert_eq!(read(1 << 40).unwrap(), b"0123456789");
+    assert!(matches!(
+        cause(&read(9).unwrap_err()),
+        Some(StorageError::TooLarge)
+    ));
+}
+
+#[test]
 fn unicode_search_regex_captures_and_one_undo() {
     let mut doc = Document::new("éA1 éa2\r\néA34", Encoding::Utf8);
     let q = Query {

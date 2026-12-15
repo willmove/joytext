@@ -201,18 +201,50 @@ pub(super) fn install(prepared: Prepared, files: Vec<PathBuf>) -> Result<Option<
     let mut restart = Command::new(binary);
     #[cfg(target_os = "linux")]
     if let Package::AppImage { extracted } = installation.kind {
-        restart = Command::new(&installation.path);
-        for key in ["APPIMAGE", "APPDIR", "ARGV0", "OWD"] {
-            restart.env_remove(key);
-        }
-        if extracted {
-            restart.env("APPIMAGE_EXTRACT_AND_RUN", "1");
-        }
+        restart = appimage(&installation.path, extracted);
     }
     restart.args(files);
     drop(guard);
     drop(staging);
     Ok(Some(restart))
+}
+
+/// The command that runs the AppImage `image` again: the runtime's variables belong to the run
+/// that is ending, and `extracted` asks for one without FUSE.
+#[cfg(target_os = "linux")]
+pub(crate) fn appimage(image: &Path, extracted: bool) -> Command {
+    let mut command = Command::new(image);
+    for key in ["APPIMAGE", "APPDIR", "ARGV0", "OWD"] {
+        command.env_remove(key);
+    }
+    if extracted {
+        command.env("APPIMAGE_EXTRACT_AND_RUN", "1");
+    }
+    command
+}
+
+/// Starts JoyText again from its executable, for a restart that is not an update.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn relaunch() -> io::Result<Command> {
+    Ok(Command::new(env::current_exe()?))
+}
+
+/// Starts JoyText the way it was started, for a restart that is not an update: from its
+/// AppImage when it runs from one, because the mount ends with this process, else from the
+/// executable.
+#[cfg(target_os = "linux")]
+pub(crate) fn relaunch() -> io::Result<Command> {
+    let exe = env::current_exe()?;
+    if let (Some(dir), Some(image)) = (env::var_os("APPDIR"), env::var_os("APPIMAGE"))
+        && exe.starts_with(&dir)
+    {
+        let extracted = env::var_os("APPIMAGE_EXTRACT_AND_RUN").is_some()
+            || Path::new(&dir)
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"appimage_extracted_"));
+        return Ok(appimage(Path::new(&image), extracted));
+    }
+    Ok(Command::new(exe))
 }
 
 #[cfg(target_os = "linux")]

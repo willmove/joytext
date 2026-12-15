@@ -5,6 +5,7 @@ use cpui::{
 use joytext::document::{Encoding, Eol};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -238,6 +239,19 @@ impl Settings {
         (fonts, loaded_custom)
     }
 
+    /// The fonts to open the window with: those of [`Self::build_font_set`], or the same with
+    /// reserve fonts when the system fonts they need cannot be opened. CPUI stops without a
+    /// font, as after a damaged fontconfig cache. `true` when the reserves are in use.
+    pub fn startup_font_set(&self, locale: InterfaceLanguage) -> (FontSet, Option<String>, bool) {
+        let (mut fonts, loaded) = self.build_font_set(locale);
+        if fonts_open(&fonts) {
+            return (fonts, loaded, false);
+        }
+        fonts.mono = reserve_fonts(true);
+        fonts.ui = reserve_fonts(false);
+        (fonts, loaded, true)
+    }
+
     pub fn editor_font(&self, loaded_custom_font: Option<&str>) -> Font {
         let kind = match self.font_preset {
             FontPreset::Monospace => FontKind::Mono,
@@ -290,6 +304,164 @@ pub fn discover_installed_fonts() -> Vec<String> {
     for &name in CANDIDATE_FONTS {
         if FontSpec::Name(name.to_owned()).check().is_ok() {
             found.push(name.to_owned());
+        }
+    }
+    found
+}
+
+/// The font bundled with JoyText, drawn when no system font opens. Its license is in
+/// `assets/fonts/LICENSE.txt`.
+const RESERVE_FONT: &[u8] = include_bytes!("../../assets/fonts/DejaVuSansMono.ttf");
+
+/// For the monospaced and the interface text: families that systems and desktops ship with,
+/// and the files CPUI names as fixed candidates. The first found comes before the bundled font.
+const RESERVE_FAMILIES: [&[&str]; 2] = [
+    &[
+        "DejaVu Sans Mono",
+        "Noto Sans Mono",
+        "Liberation Mono",
+        "Ubuntu Mono",
+        "Cascadia Mono",
+        "Consolas",
+        "Menlo",
+    ],
+    &[
+        "DejaVu Sans",
+        "Noto Sans",
+        "Liberation Sans",
+        "Ubuntu",
+        "Cantarell",
+        "Segoe UI",
+        "Helvetica",
+    ],
+];
+const RESERVE_FILES: [&[&str]; 2] = [
+    &[
+        "DejaVuSansMono.ttf",
+        "NotoSansMono-Regular.ttf",
+        "LiberationMono-Regular.ttf",
+        "consola.ttf",
+        "Menlo.ttc",
+    ],
+    &[
+        "DejaVuSans.ttf",
+        "NotoSans-Regular.ttf",
+        "LiberationSans-Regular.ttf",
+        "segoeui.ttf",
+        "SFNS.ttf",
+    ],
+];
+
+/// The reserve font file called `name`, when that is one.
+fn reserve_file(name: &str) -> Option<&'static str> {
+    RESERVE_FILES
+        .iter()
+        .flat_map(|files| files.iter())
+        .copied()
+        .find(|file| *file == name)
+}
+
+/// Whether CPUI can open the fonts of `fonts`, as it checks before drawing a window.
+pub(super) fn fonts_open(fonts: &FontSet) -> bool {
+    cpui::Offscreen::with_fonts(1.0, 1.0, 1.0, fonts).is_ok()
+}
+
+/// The fonts an editor starts with on this machine: the system's, or the reserves where none
+/// opens. Tests draw with them, so that a damaged font setup fails no test but the app's own
+/// fallback.
+#[cfg(test)]
+pub(super) fn start_fonts() -> FontSet {
+    Settings::default()
+        .startup_font_set(InterfaceLanguage::English)
+        .0
+}
+
+/// The fonts tried in order when the system's own cannot be opened: families it may still
+/// name, their files in the usual font folders, and at the end the bundled font, which opens
+/// everywhere. CPUI keeps the first 16 of a list, so that font stays within them.
+pub(super) fn reserve_fonts(monospaced: bool) -> Vec<FontSpec> {
+    let index = usize::from(!monospaced);
+    let mut specs: Vec<FontSpec> = RESERVE_FAMILIES[index]
+        .iter()
+        .map(|&family| FontSpec::Name(family.to_owned()))
+        .collect();
+    let files = font_files();
+    specs.extend(
+        RESERVE_FILES[index]
+            .iter()
+            .filter_map(|name| files.get(*name))
+            .map(|path| FontSpec::Path(path.clone())),
+    );
+    specs.push(FontSpec::Bytes(RESERVE_FONT));
+    specs
+}
+
+/// The folders where systems keep fonts, the user's included.
+fn font_folders() -> Vec<PathBuf> {
+    let mut folders = vec![
+        PathBuf::from("/usr/share/fonts"),
+        PathBuf::from("/usr/local/share/fonts"),
+    ];
+    // Where the fonts a user installs are kept.
+    #[cfg(target_os = "linux")]
+    {
+        folders.extend(dirs::data_dir().map(|data| data.join("fonts")));
+        folders.extend(dirs::home_dir().map(|home| home.join(".fonts")));
+    }
+    #[cfg(target_os = "macos")]
+    folders.extend(
+        [
+            dirs::home_dir().map(|home| home.join("Library").join("Fonts")),
+            Some(PathBuf::from("/System/Library/Fonts")),
+            Some(PathBuf::from("/Library/Fonts")),
+        ]
+        .into_iter()
+        .flatten(),
+    );
+    #[cfg(windows)]
+    folders.extend(
+        [
+            std::env::var_os("SystemRoot").map(|root| Path::new(&root).join("Fonts")),
+            dirs::data_local_dir().map(|data| data.join("Microsoft").join("Windows").join("Fonts")),
+        ]
+        .into_iter()
+        .flatten(),
+    );
+    folders
+}
+
+/// The reserve font files by name, in the font folders two levels down at most. Only read
+/// when the reserves are needed, so a large collection costs nothing otherwise.
+fn font_files() -> HashMap<&'static str, PathBuf> {
+    const VISITS: usize = 4096;
+    let mut found = HashMap::new();
+    let mut pending: Vec<(PathBuf, u8)> =
+        font_folders().into_iter().map(|path| (path, 0)).collect();
+    let mut visits = 0;
+    while let Some((folder, depth)) = pending.pop() {
+        let Ok(entries) = fs::read_dir(folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visits += 1;
+            if visits > VISITS {
+                return found;
+            }
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if depth < 2 {
+                    pending.push((path, depth + 1));
+                }
+            } else if kind.is_file()
+                && let Some(name) = path.file_name().and_then(|name| name.to_str())
+                && let Some(wanted) = reserve_file(name)
+                && !found.contains_key(wanted)
+            {
+                found.insert(wanted, path.clone());
+            }
         }
     }
     found

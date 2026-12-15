@@ -88,7 +88,8 @@ function Choose-File([string]$Path) {
 
 $editor = $null
 try {
-    $editor = Start-Process -FilePath $exe -WorkingDirectory $scratch -WindowStyle Hidden -Environment @{ JOYTEXT_CONFIG_DIR = $profileDir } -PassThru
+    # JOYTEXT_NO_DIALOG keeps a failed start from waiting at a message box.
+    $editor = Start-Process -FilePath $exe -WorkingDirectory $scratch -WindowStyle Hidden -Environment @{ JOYTEXT_CONFIG_DIR = $profileDir; JOYTEXT_NO_DIALOG = '1' } -PassThru
     $null = Wait-For { $editor.Refresh(); $editor.MainWindowTitle.Contains('未命名') } '编辑器窗口'
     $window = [Windows.Automation.AutomationElement]::FromHandle($editor.MainWindowHandle)
     Invoke-Button '打开文件'

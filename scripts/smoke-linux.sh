@@ -26,6 +26,8 @@ mkdir -m 700 runtime config
 export XDG_RUNTIME_DIR="$scratch/runtime"
 export JOYTEXT_CONFIG_DIR="$scratch/config"
 export APPIMAGE_EXTRACT_AND_RUN=1
+# A failure is read from the logs, not from a dialog waiting for a click.
+export JOYTEXT_NO_DIALOG=1
 unset WAYLAND_DISPLAY WAYLAND_SOCKET
 printf '%s\n' '{"language":"fr"}' > config/settings.json
 printf '%s\n' 'package main' 'func main() {}' > 'joytext smoke.go'

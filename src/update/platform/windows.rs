@@ -148,8 +148,9 @@ pub(crate) fn cleanup() -> Option<String> {
     if !valid_stage(&stage, &env::current_exe().ok()?.canonicalize().ok()?) {
         return None;
     }
-    // The final process can start before the helper releases its executable.
-    thread::spawn(move || {
+    // The final process can start before the helper releases its executable. Without a thread
+    // for the waiting, the folder keeps what could not be removed yet.
+    let _ = thread::Builder::new().spawn(move || {
         let helper = stage.join(HELPER);
         for _ in 0..20 {
             match fs::remove_file(&helper) {

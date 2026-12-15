@@ -2,7 +2,7 @@ mod clipboard;
 mod commands;
 mod directory;
 mod help;
-mod i18n;
+pub(crate) mod i18n;
 mod interface;
 mod line;
 mod preferences;
@@ -127,19 +127,38 @@ pub struct Editor {
     syntax_query: String,
     focus_syntax: bool,
     loaded_custom_font: Option<String>,
+    /// Whether the window opened with reserve fonts because no system font could.
+    reserve_fonts: bool,
     pending_session_active: Option<PathBuf>,
     preferences: preferences::PreferencesState,
     updater: updater::Updater,
     restart: Rc<Cell<Option<std::process::Command>>>,
 }
 
+/// The folder of the settings: `JOYTEXT_CONFIG_DIR`, else the system's for `joytext`.
+pub(crate) fn config_dir() -> Option<PathBuf> {
+    std::env::var_os("JOYTEXT_CONFIG_DIR")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::config_dir().map(|p| p.join("joytext")))
+}
+
+/// The interface language before there is an editor: the saved one, else the system's.
+pub(crate) fn interface_language() -> InterfaceLanguage {
+    config_dir()
+        .and_then(|dir| Settings::read(&dir).ok())
+        .map_or_else(
+            || InterfaceLanguage::System.resolve(),
+            |settings| settings.language.resolve(),
+        )
+}
+
 impl Editor {
     pub fn startup(files: Vec<PathBuf>) -> (Self, Options) {
-        let dir = std::env::var_os("JOYTEXT_CONFIG_DIR")
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| dirs::config_dir().map(|p| p.join("joytext")));
-        Self::startup_with_dir(dir, files)
+        Self::startup_with_dir(config_dir(), files)
+    }
+    pub fn language(&self) -> InterfaceLanguage {
+        self.locale
     }
     fn startup_with_dir(dir: Option<PathBuf>, mut files: Vec<PathBuf>) -> (Self, Options) {
         let system = InterfaceLanguage::System.resolve();
@@ -170,7 +189,7 @@ impl Editor {
                 _ => {}
             }
         }
-        let (fonts, loaded_custom_font) = prefs.build_font_set(locale);
+        let (fonts, loaded_custom_font, reserve) = prefs.startup_font_set(locale);
         let mut pending_session_active = None;
         if files.is_empty() && prefs.restore_session {
             let active_path = prefs.session_files.get(prefs.session_active).cloned();
@@ -202,6 +221,7 @@ impl Editor {
         let options = options.icon(icon);
         let mut app = Self::new(prefs, dir, files, notice);
         app.loaded_custom_font = loaded_custom_font;
+        app.reserve_fonts = reserve;
         app.pending_session_active = pending_session_active;
         #[cfg(windows)]
         let update_error = crate::update::cleanup();
@@ -211,6 +231,15 @@ impl Editor {
             updater::Updater::startup(crate::update::Installation::detect(), update_error);
         if app.prefs.crash_recovery {
             app.restore_recovery();
+        }
+        // Last, so that it stays ahead of the messages recovery leaves.
+        if reserve {
+            let text = locale.text(M::ReserveFont);
+            app.notice = if app.notice.is_empty() {
+                text.to_owned()
+            } else {
+                format!("{text} · {}", app.notice)
+            };
         }
         (app, options)
     }
@@ -257,6 +286,7 @@ impl Editor {
             syntax_query: String::new(),
             focus_syntax: false,
             loaded_custom_font: None,
+            reserve_fonts: false,
             pending_session_active: None,
             preferences: preferences::PreferencesState::default(),
             updater: updater::Updater::default(),
@@ -560,7 +590,7 @@ impl Editor {
             _ => &mut self.worker,
         };
         let worker = slot.get_or_insert_with(|| Worker::start(ui.waker()));
-        if worker.send.send(job).is_err() {
+        if !worker.submit(job) {
             self.notice = self.locale.text(M::BackgroundInterrupted).into();
             *slot = None;
             return false;

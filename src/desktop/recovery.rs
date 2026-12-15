@@ -126,32 +126,34 @@ struct Writer {
 }
 
 impl Writer {
-    fn start(waker: Waker) -> Self {
+    fn start(waker: Waker) -> io::Result<Self> {
         let pending = Pending::default();
         let (notify, ready) = mpsc::sync_channel(1);
         let (error, errors) = mpsc::channel();
         let work = pending.clone();
-        let thread = thread::spawn(move || {
-            while ready.recv().is_ok() {
-                let batch = std::mem::take(&mut *work.lock().unwrap());
-                for (path, draft) in batch {
-                    let result = match draft {
-                        Some(draft) => draft.write(&path),
-                        None => remove(&path),
-                    };
-                    if let Err(e) = result {
-                        let _ = error.send(e);
-                        waker.wake();
+        let thread = thread::Builder::new()
+            .name("joytext-recovery".into())
+            .spawn(move || {
+                while ready.recv().is_ok() {
+                    let batch = std::mem::take(&mut *work.lock().unwrap());
+                    for (path, draft) in batch {
+                        let result = match draft {
+                            Some(draft) => draft.write(&path),
+                            None => remove(&path),
+                        };
+                        if let Err(e) = result {
+                            let _ = error.send(e);
+                            waker.wake();
+                        }
                     }
                 }
-            }
-        });
-        Self {
+            })?;
+        Ok(Self {
             pending,
             notify: Some(notify),
             errors,
             thread: Some(thread),
-        }
+        })
     }
 }
 
@@ -166,6 +168,8 @@ impl Drop for Writer {
 
 pub(super) struct Recovery {
     writer: Option<Writer>,
+    /// Why a copy could not be written without a writer thread.
+    failure: Option<io::Error>,
     _locks: Vec<File>,
     session: PathBuf,
     next: u64,
@@ -238,6 +242,7 @@ impl Recovery {
         Ok((
             Self {
                 writer: None,
+                failure: None,
                 _locks: locks,
                 session,
                 next: 0,
@@ -272,14 +277,31 @@ impl Recovery {
     }
 
     pub fn queue(&mut self, waker: &Waker, path: PathBuf, draft: Option<Draft>) {
-        let writer = self
-            .writer
-            .get_or_insert_with(|| Writer::start(waker.clone()));
+        if self.writer.is_none() {
+            self.writer = Writer::start(waker.clone()).ok();
+        }
+        let Some(writer) = &mut self.writer else {
+            // Without a thread the copy is still written, before the frame returns.
+            self.write_now(path, draft);
+            return;
+        };
         writer.pending.lock().unwrap().insert(path, draft);
         let _ = writer.notify.as_ref().unwrap().try_send(());
     }
 
-    pub fn error(&self) -> Option<io::Error> {
-        self.writer.as_ref()?.errors.try_iter().last()
+    /// Writes or removes a copy on the caller, as while there is no writer thread.
+    pub(super) fn write_now(&mut self, path: PathBuf, draft: Option<Draft>) {
+        if let Err(error) = match draft {
+            Some(draft) => draft.write(&path),
+            None => remove(&path),
+        } {
+            self.failure = Some(error);
+        }
+    }
+
+    pub fn error(&mut self) -> Option<io::Error> {
+        self.failure
+            .take()
+            .or_else(|| self.writer.as_ref()?.errors.try_iter().last())
     }
 }
