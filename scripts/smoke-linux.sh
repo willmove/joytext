@@ -17,7 +17,11 @@ cleanup() {
         kill "$display_pid" 2>/dev/null || true
         wait "$display_pid" 2>/dev/null || true
     fi
-    rm -r -- "$scratch"
+    for ((attempt = 0; attempt < 20; attempt++)); do
+        rm -rf -- "$scratch" 2>/dev/null && return "$result"
+        sleep 0.1
+    done
+    return 1
 }
 trap cleanup EXIT
 

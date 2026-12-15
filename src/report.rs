@@ -74,9 +74,11 @@ impl Report {
         let length = file.metadata().map_or(0, |metadata| metadata.len());
         // The oldest records make room, so that a failure at every start cannot fill the disk.
         if length + record.len() as u64 > MAX_LOG_BYTES {
-            let _ = file.set_len(0);
+            drop(file);
+            let _ = fs::write(&self.path, record);
+        } else {
+            let _ = file.write_all(record.as_bytes());
         }
-        let _ = file.write_all(record.as_bytes());
     }
 }
 
