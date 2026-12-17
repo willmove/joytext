@@ -64,13 +64,53 @@ cargo build --release --locked
 pwsh.exe -File ./scripts/smoke-windows.ps1
 ```
 
-macOS 桌面验收使用本机发布应用包，可用独立配置目录启动。
+macOS 本地开发使用临时签名的应用包，可用独立配置目录启动。
 
 ```sh
 ./scripts/bundle-macos.sh
 codesign --verify --strict target/macos/JoyText.app
 open -n --env "JOYTEXT_CONFIG_DIR=$(mktemp -d)" target/macos/JoyText.app
 ```
+
+### macOS 签名与公证
+
+安装包含 `notarytool` 和 `stapler` 的 Xcode。使用钥匙串中的 Developer ID Application 证书及其配套私钥，在项目根目录运行以下命令。首次运行 `store-credentials` 时按交互提示保存公证凭据，后续可跳过这一步。
+
+```sh
+security find-identity -v -p codesigning
+xcrun notarytool store-credentials joytext-notary
+./scripts/bundle-macos.sh
+MACOS_SIGNING_IDENTITY='Developer ID Application: 姓名 (团队 ID)' \
+APPLE_NOTARY_PROFILE=joytext-notary ./scripts/release-macos.sh
+```
+
+签名身份可填写上面列出的完整名称或 SHA-1 指纹。发布脚本处理输入包的临时副本，原始 `target/macos/JoyText.app` 保留临时签名。分发文件为 `target/macos/JoyText-macos-<架构>.zip`。指定架构时先安装相应 Rust 目标，如 `rustup target add x86_64-apple-darwin`，再用 `./scripts/bundle-macos.sh x86_64` 和 `./scripts/release-macos.sh target/macos/x86_64/JoyText.app`，签名和公证环境变量同上。
+
+在 GitHub 仓库的 **Settings → Environments → macos-release** 中，只允许匹配 `v*` 的标签部署，并将下列凭据保存为该环境的加密密钥。主仓库推送版本标签后，独立的 macOS 发布任务下载两个架构的构建产物，核对版本和架构，再分别签名。普通构建与拉取请求无需凭据。私钥、密码和 Base64 内容均不得提交到仓库。
+
+| Secret | 内容 |
+| --- | --- |
+| `MACOS_CERTIFICATE_BASE64` | 加密 `.p12` 文件的 Base64，包含一份 Developer ID Application 证书、配套私钥及中间证书 |
+| `MACOS_CERTIFICATE_PASSWORD` | 导出该文件时设置的密码 |
+| `APPLE_API_KEY_BASE64` | App Store Connect API 私钥 `.p8` 文件的 Base64 |
+| `APPLE_API_KEY_ID` | API 密钥 ID |
+| `APPLE_API_ISSUER_ID` | 团队密钥的 Issuer ID，个人密钥省略此项 |
+
+脚本将 `.p12` 导入临时钥匙串，退出时清理钥匙串和密钥文件。签名启用 Hardened Runtime 和安全时间戳。公证状态必须为 `Accepted`。脚本将票据装订到 `.app` 后重新压缩，解压最终 ZIP 并校验签名、票据和 Gatekeeper。详见 [Apple 公证流程](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)。
+
+如果本机 `codesign` 报 `unable to build chain to self-signed root`，请检查签名证书的颁发者，确认钥匙串内有与之匹配的 [Apple Developer ID 中间证书](https://www.apple.com/certificateauthority/)，并保留系统默认信任设置。
+
+在另一台 Mac 上用浏览器下载发布包，解压后通过 Finder 启动。也可对解压目录执行以下检查，确认 Gatekeeper 显示 `accepted` 和 `Notarized Developer ID`。
+
+```sh
+codesign --verify --strict --verbose=2 JoyText.app
+xcrun stapler validate JoyText.app
+spctl --assess --type execute --verbose=4 JoyText.app
+```
+
+## 2026-12-17 macOS 公证验收
+
+在 macOS 27.2.1 的 Apple M4 上从 v0.3.1 源码重新构建。Apple 对 `arm64` 和 `x86_64` 两份提交都返回 `Accepted`，公证日志均未列出问题。最终 ZIP 解压后两版均成功显示编辑器窗口，Intel 版通过 Rosetta 运行。对附加下载隔离标记的 ZIP 副本再次解压，两版均通过 `stapler validate`、`spctl` 和 `syspolicy_check distribution`。这些结果针对本地重新打包的文件，GitHub 已发布的 v0.3.1 附件未更改。
 
 ## 2026-12-10 验证记录
 

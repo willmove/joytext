@@ -11,11 +11,13 @@ JoyText 是使用 Rust 与 CPUI 构建的原生桌面文本编辑器。它使用
 | 系统 | 文件名中的架构 | 下载与运行 |
 | --- | --- | --- |
 | Windows 10 或更新版本 | `x64`、`x86`（32 位）、`arm64` | 解压 `JoyText-windows-<架构>.zip`，运行 `joytext.exe`。 |
-| macOS 13 或更新版本 | `arm64`（Apple Silicon）、`x86_64`（Intel） | 解压 `JoyText-macos-<架构>.zip`，打开采用 ad hoc 签名的 `JoyText.app`。 |
+| macOS 13 或更新版本 | `arm64`（Apple Silicon）、`x86_64`（Intel） | 解压 `JoyText-macos-<架构>.zip`，将 `JoyText.app` 拖入「应用程序」后打开。 |
 | Linux（glibc） | `x86_64`、`aarch64`、`i686`、`armv7`、`powerpc64le`、`riscv64`、`s390x` | 下载 `.deb` 或解压 `.tar.gz` 后运行 `./joytext`。前三种架构也提供 AppImage。 |
 | Alpine Linux 3.23（musl） | `x86_64`、`aarch64` | 解压 `JoyText-linux-musl-<架构>.tar.gz`，在图形会话运行 `./joytext`。 |
 
-[下载最新正式版及 SHA-256 校验清单](https://github.com/willmove/joytext/releases/latest) · [v0.3.1 发布说明 / Release Notes](docs/releases/v0.3.1.md)
+[下载最新正式版及 SHA-256 校验清单](https://github.com/willmove/joytext/releases/latest) · [v0.3.2 发布说明 / Release Notes](docs/releases/v0.3.2.md)
+
+从 v0.3.2 起，macOS 正式版使用 Developer ID 签名并通过 Apple 公证。如果旧版被系统拦截，请下载最新正式版。`main` 分支的测试构建仍使用临时签名，从浏览器下载后可能被系统拦截。
 
 ## 应用内更新
 
@@ -66,7 +68,9 @@ cargo run --locked --release -- Cargo.toml src/main.rs
 open target/macos/JoyText.app
 ```
 
-应用包使用本地临时签名（ad hoc）。打包脚本从 `assets/joytext.png` 生成多分辨率 ICNS。窗口图标使用同一图稿的 128 像素版本 `assets/joytext-window.png`。
+本地应用包使用临时签名（ad hoc）。打包脚本从 `assets/joytext.png` 生成多分辨率 ICNS。窗口图标使用同一图稿的 128 像素版本 `assets/joytext-window.png`。
+
+macOS 正式发布流程对两个架构分别使用 Developer ID Application 签名，提交 Apple 公证并将票据装订到应用包。发布前须配置 [macOS 签名与公证凭据](docs/TESTING.md#macos-签名与公证)。缺少凭据或校验失败会停止发布。
 
 ## 启动与环境兼容
 

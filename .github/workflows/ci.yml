@@ -73,7 +73,8 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         with:
-          name: JoyText-${{ matrix.platform }}-${{ matrix.arch }}
+          # Never include ad hoc bundles in the release job's JoyText-* download.
+          name: ${{ runner.os == 'macOS' && startsWith(github.ref, 'refs/tags/v') && 'AdHoc' || 'JoyText' }}-${{ matrix.platform }}-${{ matrix.arch }}
           path: JoyText-${{ matrix.platform }}-${{ matrix.arch }}.*
           if-no-files-found: error
           retention-days: 7
@@ -201,10 +202,50 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  macos-release:
+    name: Sign and notarize macOS ${{ matrix.arch }}
+    if: github.event_name == 'push' && github.repository == 'willmove/joytext' && startsWith(github.ref, 'refs/tags/v')
+    needs: desktop
+    environment: macos-release
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: AdHoc-macos-${{ matrix.arch }}
+          path: incoming
+      - name: Check release version and architecture
+        run: |
+          ditto -x -k incoming/JoyText-macos-${{ matrix.arch }}.zip incoming
+          version=$(plutil -extract CFBundleShortVersionString raw -o - incoming/JoyText.app/Contents/Info.plist)
+          [[ "$GITHUB_REF_NAME" == "v$version" ]]
+          lipo incoming/JoyText.app/Contents/MacOS/joytext -verify_arch ${{ matrix.arch }}
+      - name: Sign, notarize and verify the release ZIP
+        env:
+          MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: ./scripts/release-macos.sh incoming/JoyText.app .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: JoyText-macos-${{ matrix.arch }}
+          path: JoyText-macos-${{ matrix.arch }}.zip
+          if-no-files-found: error
+          retention-days: 7
+
   release:
     name: Publish stable release
     if: github.event_name == 'push' && github.repository == 'willmove/joytext' && startsWith(github.ref, 'refs/tags/v')
-    needs: [desktop, linux-cross, linux-musl]
+    needs: [desktop, linux-cross, linux-musl, macos-release]
     runs-on: ubuntu-latest
     permissions:
       contents: write
