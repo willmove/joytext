@@ -11,6 +11,8 @@ use std::{
 };
 use tempfile::{NamedTempFile, TempDir};
 
+#[cfg(target_os = "linux")]
+pub(crate) mod debian;
 mod platform;
 
 pub(crate) const RELEASES: &str = "https://github.com/willmove/joytext/releases";
@@ -54,23 +56,25 @@ impl Installation {
         release.update_for(&current, &self.kind.asset_name())
     }
 
-    pub(crate) fn prepare(&self, release: &Update) -> Result<Prepared> {
+    pub(crate) fn prepare(&self, release: &Update) -> Result<Downloaded> {
+        #[cfg(target_os = "linux")]
+        if matches!(self.kind, platform::Package::Debian) {
+            let package = debian::Package::prepare(download(release)?, release)?;
+            return Ok(Downloaded::Debian(package));
+        }
         let installed = fingerprint(&self.binary())?;
         let staging = tempfile::Builder::new()
             .prefix(STAGE_PREFIX)
             .tempdir_in(self.parent()?)?;
-        let mut download = NamedTempFile::new()?;
-        let response = agent(180).get(&release.url).call()?;
-        verified_copy(response.into_body().into_reader(), &mut download, release)?;
-        download.flush()?;
+        let download = download(release)?;
         let payload = self.kind.extract(download.path(), staging.path())?;
-        Ok(Prepared {
+        Ok(Downloaded::Portable(Prepared {
             installation: self.clone(),
             staging,
             payload,
             installed,
             version: release.version.clone(),
-        })
+        }))
     }
 
     fn parent(&self) -> io::Result<&Path> {
@@ -82,6 +86,14 @@ impl Installation {
     fn binary(&self) -> PathBuf {
         self.kind.binary(&self.path)
     }
+}
+
+fn download(release: &Update) -> Result<NamedTempFile> {
+    let mut file = NamedTempFile::new()?;
+    let response = agent(180).get(&release.url).call()?;
+    verified_copy(response.into_body().into_reader(), &mut file, release)?;
+    file.flush()?;
+    Ok(file)
 }
 
 fn agent(seconds: u64) -> ureq::Agent {
@@ -184,6 +196,12 @@ fn verified_copy(reader: impl Read, mut output: impl Write, release: &Update) ->
         return Err("The update package failed its size or SHA-256 check".into());
     }
     Ok(())
+}
+
+pub(crate) enum Downloaded {
+    Portable(Prepared),
+    #[cfg(target_os = "linux")]
+    Debian(debian::Package),
 }
 
 pub(crate) struct Prepared {

@@ -544,7 +544,7 @@ impl Editor {
         self.persist_prefs();
     }
     fn prepare_restart(&mut self) -> bool {
-        let exe = match std::env::current_exe() {
+        let exe = match self.updater.restart_exe() {
             Ok(exe) => exe,
             Err(error) => {
                 self.notice = self.locale.format(M::RestartFailed, &[&error]).to_string();
@@ -918,7 +918,7 @@ impl Editor {
     }
     fn close_flow(&mut self, ui: &mut Ui<'_>) {
         let Some(target) = self.closing else { return };
-        if self.save_dialog.is_some() {
+        if self.save_dialog.is_some() || self.updater.installing() {
             return;
         }
         if match target {

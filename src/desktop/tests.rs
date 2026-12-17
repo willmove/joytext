@@ -409,6 +409,34 @@ fn update_restart_can_be_cancelled_with_dirty_tabs() {
     assert_eq!(desktop.app.tabs[0].doc.text(), "未保存的修改");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn debian_restart_preserves_edits_on_cancel_and_reopens_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("有空格的 文件.txt");
+    fs::write(&path, "original").unwrap();
+    let mut d = Desktop::new();
+    d.app.initial.push(path.clone());
+    d.frame();
+    d.drain();
+    d.type_text("修改");
+    d.app.updater = updater::Updater::installed_for_test();
+    d.frame();
+    d.click("有可用更新");
+    d.click("立即重启");
+    d.click("取消");
+    assert!(d.app.restart.take().is_none());
+    assert!(d.app.tabs[d.app.active].doc.dirty());
+    d.click("有可用更新");
+    d.click("立即重启");
+    d.click("保存");
+    d.drain();
+    let command = d.app.restart.take().unwrap();
+    assert_eq!(command.get_program(), "/usr/bin/joytext");
+    assert_eq!(command.get_args().collect::<Vec<_>>(), [path.as_os_str()]);
+    assert!(fs::read_to_string(path).unwrap().contains("修改"));
+}
+
 #[test]
 fn clipboard_indentation_and_pointer_work_in_a_small_window() {
     let mut d = Desktop::new();

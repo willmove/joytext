@@ -72,3 +72,21 @@ fn stale_or_concurrent_installation_is_rejected() {
     fs::write(&target, b"changed").unwrap();
     assert!(lock_installation(dir.path(), &target, fingerprint).is_err());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn system_packages_never_use_portable_updates() {
+    assert!(platform::detect(Path::new("/usr/bin/another-editor")).is_none());
+    assert!(platform::detect(Path::new("/usr/local/bin/joytext")).is_none());
+    let portable = platform::detect(Path::new("/home/user/joytext")).unwrap();
+    assert!(matches!(portable.kind, platform::Package::LinuxArchive));
+    let deb = platform::Package::Debian.asset_name();
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(deb, "JoyText-linux-x86_64.deb");
+    let mut candidate = release("v0.3.2", b"deb");
+    candidate.assets[0].name = deb.clone();
+    let current = Version::parse("0.3.1+uos.1").unwrap();
+    assert!(candidate.update_for(&current, &deb).unwrap().is_some());
+    candidate.assets[0].name = portable.kind.asset_name();
+    assert!(candidate.update_for(&current, &deb).is_err());
+}

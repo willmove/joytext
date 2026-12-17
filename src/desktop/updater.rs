@@ -1,5 +1,5 @@
 use super::{Editor, Target, i18n::Message as M};
-use crate::update::{self, Installation, Prepared, Update};
+use crate::update::{self, Downloaded, Installation, Update};
 use cpui::Ui;
 use std::{sync::mpsc, thread};
 
@@ -11,7 +11,11 @@ enum State {
     Current,
     Available(Update),
     Downloading,
-    Prepared(Prepared),
+    Prepared(Downloaded),
+    #[cfg(target_os = "linux")]
+    Installing,
+    #[cfg(target_os = "linux")]
+    Installed(semver::Version),
     Failed(String),
 }
 
@@ -85,7 +89,36 @@ impl Updater {
     }
 
     pub(super) fn pending(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if matches!(self.state, State::Installing | State::Installed(_)) {
+            return true;
+        }
         matches!(self.state, State::Available(_) | State::Prepared(_))
+    }
+
+    pub(super) fn installing(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if matches!(self.state, State::Installing) {
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn restart_exe(&self) -> std::io::Result<std::path::PathBuf> {
+        // After a dpkg upgrade /proc/self/exe points at a deleted inode.
+        #[cfg(target_os = "linux")]
+        if matches!(self.state, State::Installed(_)) {
+            return Ok(update::debian::BINARY.into());
+        }
+        std::env::current_exe()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn installed_for_test() -> Self {
+        Self {
+            state: State::Installed(semver::Version::new(0, 3, 2)),
+            ..Self::default()
+        }
     }
 }
 
@@ -93,7 +126,9 @@ impl Updater {
 enum Choice {
     Close,
     Download,
-    Restart,
+    #[cfg(target_os = "linux")]
+    Authorize,
+    Restart(Target),
     Releases,
     Retry,
 }
@@ -137,10 +172,27 @@ impl Editor {
                         ui.text(t(M::UpdateDownloading)).w_fill();
                         None
                     }
-                    State::Prepared(update) => {
+                    State::Prepared(Downloaded::Portable(update)) => {
                         ui.text(self.locale.format(M::UpdatePrepared, &[&update.version]))
                             .w_fill();
-                        Some((M::UpdateRestart, Choice::Restart))
+                        Some((M::UpdateRestart, Choice::Restart(Target::Update)))
+                    }
+                    #[cfg(target_os = "linux")]
+                    State::Prepared(Downloaded::Debian(package)) => {
+                        ui.text(self.locale.format(M::UpdatePrepared, &[&package.version]))
+                            .w_fill();
+                        Some((M::UpdateAuthorize, Choice::Authorize))
+                    }
+                    #[cfg(target_os = "linux")]
+                    State::Installing => {
+                        ui.text(t(M::UpdateInstalling)).w_fill();
+                        None
+                    }
+                    #[cfg(target_os = "linux")]
+                    State::Installed(version) => {
+                        ui.text(self.locale.format(M::UpdateInstalled, &[version]))
+                            .w_fill();
+                        Some((M::RestartNow, Choice::Restart(Target::Restart)))
                     }
                     State::Failed(error) => {
                         ui.text(t(M::UpdateFailed)).w_fill();
@@ -151,6 +203,11 @@ impl Editor {
                 ui.row().w_fill().gap(8).justify_end().children(|ui| {
                     if ui.button(t(M::Close)).clicked() {
                         return Some(Choice::Close);
+                    }
+                    if matches!(self.updater.state, State::Failed(_))
+                        && ui.button(t(M::UpdateReleases)).clicked()
+                    {
+                        return Some(Choice::Releases);
                     }
                     action
                         .filter(|(label, _)| ui.button(t(*label)).primary().clicked())
@@ -173,9 +230,22 @@ impl Editor {
                     });
                 }
             }
-            Some(Choice::Restart) => {
+            #[cfg(target_os = "linux")]
+            Some(Choice::Authorize) => {
+                if let State::Prepared(Downloaded::Debian(package)) =
+                    std::mem::take(&mut self.updater.state)
+                {
+                    self.updater
+                        .start(ui, State::Installing, move || match package.install() {
+                            Ok(true) => State::Installed(package.version),
+                            Ok(false) => State::Prepared(Downloaded::Debian(package)),
+                            Err(error) => State::Failed(error.to_string()),
+                        });
+                }
+            }
+            Some(Choice::Restart(target)) => {
                 ui.close_dialog("updates");
-                self.closing = Some(Target::Update);
+                self.closing = Some(target);
             }
             Some(Choice::Releases) => {
                 if let Err(error) = open::that_detached(update::RELEASES) {
@@ -192,7 +262,8 @@ impl Editor {
     }
 
     pub(super) fn install_update(&mut self, ui: &mut Ui<'_>) -> bool {
-        let State::Prepared(update) = std::mem::take(&mut self.updater.state) else {
+        let State::Prepared(Downloaded::Portable(update)) = std::mem::take(&mut self.updater.state)
+        else {
             return false;
         };
         let files = self

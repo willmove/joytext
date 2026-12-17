@@ -98,6 +98,7 @@ fi
 debroot="$stage/deb-root"
 mkdir -p "$debroot/DEBIAN" "$stage/debian"
 cp -a "$appdir/usr" "$debroot/"
+install -Dm755 packaging/linux/install-update "$debroot/usr/lib/joytext/install-update"
 # dpkg-shlibdeps finds the minimum versions of the libraries linked by the executable.
 # Winit also loads keyboard/display libraries dynamically, so list those explicitly.
 cat > "$stage/debian/control" <<'CONTROL'
@@ -119,7 +120,7 @@ Priority: optional
 Architecture: $deb_arch
 Maintainer: JoyText contributors <12906684+willmove@users.noreply.github.com>
 Depends: ${deps#shlibs:Depends=}, libfontconfig1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-cursor0, libx11-6, libxcursor1, libxi6, libxrandr2
-Recommends: fonts-dejavu-core, fonts-noto-cjk, fonts-noto-color-emoji, xdg-desktop-portal
+Recommends: fonts-dejavu-core, fonts-noto-cjk, fonts-noto-color-emoji, xdg-desktop-portal, pkexec, apt
 Homepage: https://github.com/willmove/joytext
 Description: Native desktop text editor
  JoyText is a CPU-rendered editor for text, Markdown, and source code.

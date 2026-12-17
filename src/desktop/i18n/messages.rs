@@ -69,6 +69,12 @@ messages! {
     UpdateDownloading => ["Downloading and verifying the update…", "正在下载并验证更新…", "正在下載並驗證更新…", "アップデートをダウンロードして検証中…", "업데이트 다운로드 및 검증 중…", "Téléchargement et vérification de la mise à jour…", "Update wird heruntergeladen und geprüft…", "Descargando y verificando la actualización…"];
     UpdatePrepared => ["JoyText {0} is ready to install.", "JoyText {0} 已准备好安装。", "JoyText {0} 已準備好安裝。", "JoyText {0} をインストールできます。", "JoyText {0}을 설치할 준비가 되었습니다.", "JoyText {0} est prêt à être installé.", "JoyText {0} ist zur Installation bereit.", "JoyText {0} está listo para instalarse."];
     UpdateRestart => ["Install and Restart", "安装并重启", "安裝並重新啟動", "インストールして再起動", "설치하고 다시 시작", "Installer et redémarrer", "Installieren und neu starten", "Instalar y reiniciar"];
+    #[cfg(target_os = "linux")]
+    UpdateAuthorize => ["Authorize Installation", "授权安装", "授權安裝", "インストールを許可", "설치 승인", "Autoriser l’installation", "Installation autorisieren", "Autorizar instalación"];
+    #[cfg(target_os = "linux")]
+    UpdateInstalling => ["Waiting for system authorization and installation…", "正在等待系统授权并安装更新…", "正在等待系統授權並安裝更新…", "システムの認証とインストールを待っています…", "시스템 승인 및 설치를 기다리는 중…", "En attente de l’autorisation du système et de l’installation…", "Warten auf Systemfreigabe und Installation…", "Esperando la autorización del sistema y la instalación…"];
+    #[cfg(target_os = "linux")]
+    UpdateInstalled => ["JoyText {0} is installed. Restart to use it.", "JoyText {0} 已安装，重启编辑器后生效。", "JoyText {0} 已安裝，重新啟動編輯器後生效。", "JoyText {0} をインストールしました。再起動すると反映されます。", "JoyText {0} 설치가 완료되었습니다. 다시 시작하면 적용됩니다.", "JoyText {0} est installé. Redémarrez pour l’utiliser.", "JoyText {0} ist installiert. Starten Sie den Editor neu.", "JoyText {0} está instalado. Reinicia el editor para usarlo."];
     UpdateFailed => ["JoyText could not update.", "JoyText 更新失败。", "JoyText 更新失敗。", "JoyText を更新できませんでした。", "JoyText를 업데이트하지 못했습니다.", "Impossible de mettre à jour JoyText.", "JoyText konnte nicht aktualisiert werden.", "No se pudo actualizar JoyText."];
     UpdateRetry => ["Try Again", "重试", "重試", "再試行", "다시 시도", "Réessayer", "Erneut versuchen", "Reintentar"];
     OpenFile => ["Open File", "打开文件", "開啟檔案", "ファイルを開く", "파일 열기", "Ouvrir un fichier", "Datei öffnen", "Abrir archivo"];

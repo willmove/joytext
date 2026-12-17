@@ -90,6 +90,17 @@ jobs:
             apt-get install -y --no-install-recommends xvfb xdotool fonts-dejavu-core \
               "./JoyText-linux-$PACKAGE_ARCH.deb"
             timeout -k 5s 45s ./scripts/smoke-linux.sh x11 /usr/bin/joytext
+            # Exercise the installed helper in this disposable container without a desktop agent.
+            deb="./JoyText-linux-$PACKAGE_ARCH.deb"
+            helper=/usr/lib/joytext/install-update
+            version=$(dpkg-deb -f "$deb" Version)
+            dpkg-deb -R "$deb" /tmp/upgrade
+            sed -i "s/^Version:.*/Version: $version+test1/" /tmp/upgrade/DEBIAN/control
+            dpkg-deb -b /tmp/upgrade /tmp/upgrade.deb
+            digest=$(sha256sum /tmp/upgrade.deb)
+            if "$helper" invalid "$version" "$version+test1" </tmp/upgrade.deb; then exit 1; fi
+            "$helper" "${digest%% *}" "$version" "$version+test1" </tmp/upgrade.deb
+            if "$helper" "${digest%% *}" "$version+test1" "$version+test1" </tmp/upgrade.deb; then exit 1; fi
           '
       - name: Smoke test the AppImage on Arch Linux Wayland
         timeout-minutes: 4

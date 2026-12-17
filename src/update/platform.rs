@@ -19,6 +19,8 @@ pub(super) enum Package {
     AppImage { extracted: bool },
     #[cfg(target_os = "linux")]
     LinuxArchive,
+    #[cfg(target_os = "linux")]
+    Debian,
 }
 
 impl Package {
@@ -49,6 +51,8 @@ impl Package {
             }
             #[cfg(target_os = "linux")]
             Self::AppImage { .. } => format!("JoyText-linux-{arch}.AppImage"),
+            #[cfg(target_os = "linux")]
+            Self::Debian => format!("JoyText-linux-{arch}.deb"),
             #[cfg(target_os = "linux")]
             Self::LinuxArchive => {
                 let target = if cfg!(target_env = "musl") {
@@ -105,6 +109,8 @@ impl Package {
             Self::AppImage { .. } => {
                 extract_file(File::open(download)?, staging.join("joytext.new"))
             }
+            #[cfg(target_os = "linux")]
+            Self::Debian => Err("Debian packages must be installed by APT".into()),
             #[cfg(target_os = "linux")]
             Self::LinuxArchive => {
                 let mut archive =
@@ -175,8 +181,10 @@ pub(super) fn detect(exe: &Path) -> Option<Installation> {
                     .as_encoded_bytes()
                     .starts_with(b"appimage_extracted_");
             (image, Package::AppImage { extracted })
+        } else if debian::supported(exe) {
+            (exe.to_owned(), Package::Debian)
         } else if exe.starts_with("/usr") || exe.starts_with("/bin") {
-            // Keep system installations under the package manager.
+            // Never replace a system executable with a portable build.
             return None;
         } else {
             (exe.to_owned(), Package::LinuxArchive)

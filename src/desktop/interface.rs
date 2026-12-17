@@ -606,7 +606,9 @@ impl App for Editor {
         ));
     }
     fn close_requested(&mut self, _: Window) -> bool {
-        if matches!(self.closing, Some(Target::Update | Target::Restart)) {
+        if self.updater.installing()
+            || matches!(self.closing, Some(Target::Update | Target::Restart))
+        {
             return false;
         }
         if self.tabs.iter().any(|t| t.doc.dirty())

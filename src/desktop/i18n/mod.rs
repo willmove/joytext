@@ -156,15 +156,15 @@ impl InterfaceLanguage {
 }
 
 macro_rules! messages {
-    ($($id:ident => [$($translation:literal),+ $(,)?];)+) => {
+    ($($(#[$attr:meta])* $id:ident => [$($translation:literal),+ $(,)?];)+) => {
         #[derive(Clone, Copy, Debug)]
-        pub enum Message { $($id),+ }
+        pub enum Message { $($(#[$attr])* $id),+ }
         impl Message {
             #[cfg(test)]
-            const ALL: &[Self] = &[$(Self::$id),+];
+            const ALL: &[Self] = &[$($(#[$attr])* Self::$id),+];
 
             const fn translations(self) -> [&'static str; 8] {
-                match self { $(Self::$id => [$($translation),+],)+ }
+                match self { $($(#[$attr])* Self::$id => [$($translation),+],)+ }
             }
         }
     };

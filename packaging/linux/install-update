@@ -1,0 +1,40 @@
+#!/bin/sh
+# Installed by the .deb and invoked via pkexec, with the verified package on stdin.
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+umask 077
+[ "$#" -eq 3 ] || exit 1
+digest=$1
+current=$2
+target=$3
+
+fail() {
+    echo "$1" >&2
+    exit 1
+}
+
+# Snapshot the input before checking it. APT must not reopen a user-writable file
+# that could have changed while the authorization dialog was open.
+stage=$(mktemp -d /var/tmp/joytext-update.XXXXXXXXXX)
+trap 'rm -rf -- "$stage"' EXIT
+package=$stage/joytext.deb
+head -c 134217729 > "$package"
+[ "$(stat -c %s "$package")" -le 134217728 ] || fail "Package exceeds the size limit"
+actual=$(sha256sum "$package")
+[ "${actual%% *}" = "$digest" ] || fail "JoyText package checksum mismatch"
+
+installed=$(dpkg-query --show --showformat='${Status} ${Version} ${Architecture}' joytext)
+arch=${installed##* }
+[ "$installed" = "install ok installed $current $arch" ] || fail "JoyText changed or is on hold"
+candidate=$(dpkg-deb --show --showformat='${Package} ${Version} ${Architecture}' "$package")
+[ "$candidate" = "joytext $target $arch" ] || fail "Unexpected JoyText package"
+dpkg --compare-versions "$target" gt "$current" || fail "Expected a newer JoyText version"
+
+# Allow APT's unprivileged _apt user to read the verified, root-owned release.
+chmod 0644 "$package"
+chmod 0711 "$stage"
+umask 022
+apt-get --yes --only-upgrade --no-remove --no-install-recommends install "$package" </dev/null
+updated=$(dpkg-query --show --showformat='${Status} ${Version} ${Architecture}' joytext)
+[ "$updated" = "install ok installed $target $arch" ] || fail "JoyText update was not applied"
