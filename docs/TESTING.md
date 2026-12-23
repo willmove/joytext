@@ -8,7 +8,7 @@
 4. `cargo build --locked --release` 验证可分发的本机二进制。记录体积与平台。
 5. 发布模式下生成确定性多语言大文件，分别记录打开、随机编辑、行定位和全文检索的数据规模与耗时。
 
-GitHub Actions 对 Windows x64 / x86 / ARM64、macOS Apple Silicon / Intel 和 Ubuntu x86_64 / ARM64 执行构建与回归。Ubuntu 22.04 构建的 Linux 包在 Ubuntu 和 Arch Linux 的 Weston Wayland 中测试 AppImage，在 Debian 12 的 Xvfb X11 中测试已安装的 `.deb`。
+GitHub Actions 对 Windows x64 / x86 / ARM64、macOS Apple Silicon / Intel 和 Ubuntu x86_64 / ARM64 执行构建与回归。x86_64 和 aarch64 的 Linux 包在 Ubuntu 20.04（glibc 2.31）容器中构建，以兼容 Ubuntu 20.04 及银河麒麟 V10 SP1 等旧 glibc 系统；AppImage 在 Ubuntu 22.04 和 Arch Linux 的 Weston Wayland 中测试，已安装的 `.deb` 在 Debian 12 和 Ubuntu 20.04 的 Xvfb X11 中测试。
 
 Linux i686、ARMv7、PowerPC64LE、RISC-V 64 和 s390x 在 Debian 中交叉构建，并在目标架构的 X11 会话中安装和启动 `.deb`。i686 在 x86_64 runner 上运行，其他四种架构使用 QEMU。i686 也运行 AppImage。Alpine Linux 3.23 的 x86_64 和 ARM64 构建解压 `linux-musl` 归档后执行 X11 冒烟测试。
 

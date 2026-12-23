@@ -53,7 +53,7 @@ chmod +x "$image"
 "./$image"
 ```
 
-FUSE 无法挂载时，可运行 `"./$image" --appimage-extract-and-run`。glibc 构建的系统基线为 x86_64 和 aarch64 的 Ubuntu 22.04、i686、armv7 和 powerpc64le 的 Debian 12，以及 riscv64 和 s390x 的 Debian 13。便携包需要系统的 Fontconfig、libxkbcommon 和所用图形会话的显示库。Alpine 使用 `linux-musl` 压缩包，CI 覆盖 Alpine 3.23 的 X11 启动。[AppImage 运行说明](https://docs.appimage.org/user-guide/run-appimages.html) · [Omarchy 桌面验收](docs/TESTING.md#omarchy-hyprland-appimage-验收)
+FUSE 无法挂载时，可运行 `"./$image" --appimage-extract-and-run`。glibc 构建的系统基线为 x86_64 和 aarch64 的 Ubuntu 20.04（glibc 2.31，兼容银河麒麟 V10 SP1、UOS 20 等）、i686、armv7 和 powerpc64le 的 Debian 12，以及 riscv64 和 s390x 的 Debian 13。便携包需要系统的 Fontconfig、libxkbcommon 和所用图形会话的显示库。Alpine 使用 `linux-musl` 压缩包，CI 覆盖 Alpine 3.23 的 X11 启动。[AppImage 运行说明](https://docs.appimage.org/user-guide/run-appimages.html) · [Omarchy 桌面验收](docs/TESTING.md#omarchy-hyprland-appimage-验收)
 
 ## 从源码运行
 
