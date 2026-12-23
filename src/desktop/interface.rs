@@ -304,14 +304,15 @@ impl Editor {
     fn tab_bar(&mut self, ui: &mut Ui<'_>) {
         let locale = self.locale;
         let t = |key| locale.text(key);
-        ui.row()
+        let (_, bar) = ui
+            .row()
             .w_fill()
             .h(39)
             .px(6)
             .gap(3)
             .items_center()
             .bg_muted()
-            .children(|ui| {
+            .children_with_response(|ui| {
                 if ui
                     .button(t(M::NewTab))
                     .icon(IconName::Plus)
@@ -351,6 +352,9 @@ impl Editor {
                     self.closing = Some(Target::Tab(self.tabs[i].id));
                 }
             });
+        if bar.double_clicked() {
+            self.blank();
+        }
     }
     fn panel(&mut self, ui: &mut Ui<'_>, panel: Panel) {
         let locale = self.locale;

@@ -1357,3 +1357,64 @@ fn startup_falls_back_to_reserve_fonts_without_system_fonts() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn double_click_on_blank_tab_bar_area_opens_a_new_tab() {
+    let mut d = Desktop::new();
+    let base = Instant::now();
+    let click_at = |d: &mut Desktop, at: (f32, f32), ms: u64| {
+        d.ctx.input.time = Some(base + Duration::from_millis(ms));
+        d.ctx.input.pointer = Some(at);
+        d.ctx.input.pressed = true;
+        d.ctx.input.down = true;
+        d.frame();
+        d.ctx.input.released = true;
+        d.ctx.input.down = false;
+        d.frame();
+        d.ctx.input.time = None;
+    };
+    let tab_rects = |d: &Desktop| {
+        d.ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Tab)
+            .map(|(_, n)| n.bounds().unwrap())
+            .collect::<Vec<_>>()
+    };
+
+    d.frame();
+    let first = tab_rects(&d)[0];
+    let blank = (
+        first.x1 as f32 + 150.0,
+        ((first.y0 + first.y1) / 2.0) as f32,
+    );
+
+    click_at(&mut d, blank, 1000);
+    assert_eq!(d.app.tabs.len(), 1);
+    click_at(&mut d, blank, 3000);
+    assert_eq!(d.app.tabs.len(), 1);
+
+    click_at(&mut d, blank, 5000);
+    assert_eq!(d.app.tabs.len(), 1);
+    click_at(&mut d, blank, 5150);
+    assert_eq!(d.app.tabs.len(), 2);
+    assert_eq!(d.app.active, 1);
+
+    let tab = tab_rects(&d)[0];
+    let on_tab = (
+        ((tab.x0 + tab.x1) / 2.0) as f32,
+        ((tab.y0 + tab.y1) / 2.0) as f32,
+    );
+    click_at(&mut d, on_tab, 6000);
+    click_at(&mut d, on_tab, 6150);
+    assert_eq!(d.app.tabs.len(), 2);
+    assert_eq!(d.app.active, 0);
+
+    let rects = tab_rects(&d);
+    let last = *rects.last().unwrap();
+    let next_blank = (last.x1 as f32 + 150.0, ((last.y0 + last.y1) / 2.0) as f32);
+    click_at(&mut d, next_blank, 7000);
+    click_at(&mut d, next_blank, 7150);
+    assert_eq!(d.app.tabs.len(), 3);
+}
