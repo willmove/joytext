@@ -15,7 +15,7 @@ JoyText 是使用 Rust 与 CPUI 构建的原生桌面文本编辑器。它使用
 | Linux（glibc） | `x86_64`、`aarch64`、`i686`、`armv7`、`powerpc64le`、`riscv64`、`s390x` | 下载 `.deb` 或解压 `.tar.gz` 后运行 `./joytext`。前三种架构也提供 AppImage。 |
 | Alpine Linux 3.23（musl） | `x86_64`、`aarch64` | 解压 `JoyText-linux-musl-<架构>.tar.gz`，在图形会话运行 `./joytext`。 |
 
-[下载最新正式版及 SHA-256 校验清单](https://github.com/willmove/joytext/releases/latest) · [v0.3.2 发布说明 / Release Notes](docs/releases/v0.3.2.md)
+[下载最新正式版及 SHA-256 校验清单](https://github.com/willmove/joytext/releases/latest) · [v0.3.3 发布说明 / Release Notes](docs/releases/v0.3.3.md)
 
 从 v0.3.2 起，macOS 正式版使用 Developer ID 签名并通过 Apple 公证。如果旧版被系统拦截，请下载最新正式版。`main` 分支的测试构建仍使用临时签名，从浏览器下载后可能被系统拦截。
 
@@ -89,7 +89,7 @@ macOS 正式发布流程对两个架构分别使用 Developer ID Application 签
 
 ## 编辑与保存
 
-- 从菜单、拖放或命令行打开文件。每个标签独立保留选区、视口和撤销历史。关闭有修改的标签或窗口时可以保存、放弃或取消。
+- 从菜单、拖放或命令行打开文件，双击标签右侧空白处新建标签。每个标签独立保留选区、视口和撤销历史。关闭有修改的标签或窗口时可以保存、放弃或取消。
 - 左右移动和退格按字素处理，支持鼠标拖选、输入法预编辑、剪贴板、自动缩进、选区增减缩进、复制行、去行尾空白及大小写转换。
 - 按住 Mod 点击可添加或移除光标，也可从“编辑”菜单向上一行或下一行添加。输入、粘贴与删除应用到各光标，单次操作可一次撤销。Esc 保留主光标。
 - 双向混排支持同一行中的阿拉伯文、希伯来文、中文和拉丁文字。点击与选区跟随可视布局，左右键按逻辑字素移动。Linux 输入法和纯 Wayland 的原生验收进度见[平台记录](docs/TESTING.md#linux-原生桌面验收)。
