@@ -96,11 +96,13 @@ impl Updater {
         matches!(self.state, State::Available(_) | State::Prepared(_))
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn installing(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        if matches!(self.state, State::Installing) {
-            return true;
-        }
+        matches!(self.state, State::Installing)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn installing(&self) -> bool {
         false
     }
 
