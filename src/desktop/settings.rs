@@ -13,7 +13,7 @@ use std::{
 
 pub const FONT_SIZE_MIN: u16 = 10;
 pub const FONT_SIZE_MAX: u16 = 36;
-pub const FONT_SIZE_DEFAULT: u16 = 15;
+pub const FONT_SIZE_DEFAULT: u16 = 14;
 pub const LINE_HEIGHT_MIN: f32 = 1.0;
 pub const LINE_HEIGHT_MAX: f32 = 3.0;
 pub const LINE_HEIGHT_DEFAULT: f32 = 1.5;
