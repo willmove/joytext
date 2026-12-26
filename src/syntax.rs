@@ -238,6 +238,10 @@ pub fn detect(path: Option<&Path>) -> &'static Language {
     .unwrap_or(&PLAIN)
 }
 
+pub fn for_fence(info: &str) -> &'static Language {
+    fence_language(info)
+}
+
 fn fence_language(info: &str) -> &'static Language {
     let name = info.split_ascii_whitespace().next().unwrap_or("");
     LANGUAGES
@@ -300,6 +304,18 @@ pub fn tokens(text: &str, language: &Language) -> Vec<(Range<usize>, Token)> {
     let mut spans = Vec::new();
     lex_line(text, language, &mut State::default(), Some(&mut spans));
     spans
+}
+
+pub fn highlight_lines(code: &str, language: &Language) -> Vec<Vec<(Range<usize>, Token)>> {
+    let mut state = State::default();
+    let mut lines = Vec::new();
+    for raw in code.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let mut spans = Vec::new();
+        lex_line(line, language, &mut state, Some(&mut spans));
+        lines.push(spans);
+    }
+    lines
 }
 
 fn lex_line(text: &str, language: &Language, state: &mut State, spans: Option<&mut Spans>) {

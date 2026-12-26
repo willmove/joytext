@@ -6,6 +6,7 @@ pub(crate) mod i18n;
 mod interface;
 mod line;
 mod preferences;
+mod preview;
 mod recovery;
 mod settings;
 #[cfg(test)]
@@ -23,6 +24,7 @@ use joytext::{
     storage::{self, Expected, Fingerprint},
     syntax::{self, Language},
 };
+use preview::{PreviewAction, PreviewMode, PreviewState};
 use recovery::{Draft, Recovery, Restored};
 use settings::Settings;
 use std::{
@@ -51,6 +53,8 @@ struct Tab {
     recovery: Option<(PathBuf, u64)>,
     dirty_since: Option<(u64, Instant)>,
     auto_save_attempted: Option<u64>,
+    preview_mode: PreviewMode,
+    preview: Option<Box<PreviewState>>,
 }
 
 impl Tab {
@@ -113,6 +117,8 @@ pub struct Editor {
     worker: Option<Worker>,
     search_worker: Option<Worker>,
     directory_worker: Option<Worker>,
+    preview_worker: Option<Worker>,
+    preview_width: f32,
     directory: directory::DirectoryPanel,
     search_generation: Arc<AtomicU64>,
     searching: bool,
@@ -272,6 +278,8 @@ impl Editor {
             worker: None,
             search_worker: None,
             directory_worker: None,
+            preview_worker: None,
+            preview_width: 0.0,
             directory: directory::DirectoryPanel::default(),
             search_generation: Arc::default(),
             searching: false,
@@ -312,6 +320,8 @@ impl Editor {
             recovery: None,
             dirty_since: None,
             auto_save_attempted: None,
+            preview_mode: PreviewMode::Source,
+            preview: None,
         });
         self.activate(self.tabs.len() - 1);
     }
@@ -365,6 +375,8 @@ impl Editor {
                 language: None,
                 dirty_since: None,
                 auto_save_attempted: None,
+                preview_mode: PreviewMode::Source,
+                preview: None,
             });
         }
         if count > 0 {
@@ -587,6 +599,7 @@ impl Editor {
         let slot = match &job {
             Job::Search(_) => &mut self.search_worker,
             Job::Directory(_) => &mut self.directory_worker,
+            Job::Preview(_) | Job::LoadImage { .. } => &mut self.preview_worker,
             _ => &mut self.worker,
         };
         let worker = slot.get_or_insert_with(|| Worker::start(ui.waker()));
@@ -792,6 +805,8 @@ impl Editor {
                                 recovery: None,
                                 dirty_since: None,
                                 auto_save_attempted: None,
+                                preview_mode: PreviewMode::Source,
+                                preview: None,
                             };
                             if reuse {
                                 self.tabs[0] = tab;
@@ -894,6 +909,25 @@ impl Editor {
                 }
             }
             Completion::Directory { serial, outcome } => self.directory_complete(serial, outcome),
+            Completion::Preview {
+                id,
+                revision,
+                serial,
+                document,
+            } => {
+                if let Some(i) = self.by_id(id)
+                    && let Some(preview) = self.tabs[i].preview.as_deref_mut()
+                {
+                    preview.apply_parsed(revision, serial, document);
+                }
+            }
+            Completion::ImageLoaded { id, path, bitmap } => {
+                if let Some(i) = self.by_id(id)
+                    && let Some(preview) = self.tabs[i].preview.as_deref_mut()
+                {
+                    preview.apply_image(path, bitmap);
+                }
+            }
         }
     }
     fn cancel_close(&mut self) {
@@ -1133,10 +1167,126 @@ impl Editor {
             }
         }
     }
+    fn set_preview_mode(&mut self, mode: PreviewMode) {
+        let tab = &mut self.tabs[self.active];
+        if tab.preview_mode == mode {
+            return;
+        }
+        tab.preview_mode = mode;
+        if mode == PreviewMode::Source {
+            if let Some(mut preview) = tab.preview.take() {
+                preview.cancel();
+            }
+            self.focus_editor = self.panel.is_none();
+        } else {
+            tab.preview
+                .get_or_insert_with(|| Box::new(PreviewState::default()));
+            if mode == PreviewMode::Split {
+                self.focus_editor = self.panel.is_none();
+            }
+        }
+    }
+    fn handle_preview_action(&mut self, ui: &mut Ui<'_>, action: PreviewAction) {
+        match action {
+            PreviewAction::SetMode(mode) => self.set_preview_mode(mode),
+            PreviewAction::ToggleSyncScroll => {
+                self.prefs.preview_sync_scroll = !self.prefs.preview_sync_scroll;
+                self.persist_prefs();
+            }
+            PreviewAction::CopyCode(code) => {
+                clipboard::copy(ui, code);
+                self.notice = self.locale.text(M::CodeCopied).into();
+            }
+            PreviewAction::ToggleTask { range, checked } => {
+                let tab = &mut self.tabs[self.active];
+                let rope = tab.doc.text();
+                if range.end <= rope.len_bytes() && range.len() == 3 {
+                    let start_char = rope.byte_to_char(range.start);
+                    let end_char = rope.byte_to_char(range.end);
+                    let current: String = rope.slice(start_char..end_char).chars().collect();
+                    if matches!(current.as_str(), "[ ]" | "[x]" | "[X]") {
+                        let replacement = if checked { "[ ]" } else { "[x]" };
+                        tab.doc.replace(start_char..end_char, replacement);
+                        tab.view.reveal = true;
+                    }
+                }
+            }
+            PreviewAction::OpenLink(target) => self.open_preview_link(ui, &target),
+        }
+        ui.request_repaint();
+    }
+    fn open_preview_link(&mut self, ui: &mut Ui<'_>, target: &str) {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(fragment) = trimmed.strip_prefix('#') {
+            if let Some(preview) = self.tabs[self.active].preview.as_deref_mut() {
+                if let Some(block) = preview.doc.anchor_block(fragment) {
+                    preview.pending_jump = Some(block);
+                } else {
+                    self.notice = self
+                        .locale
+                        .format(M::AnchorNotFound, &[&fragment])
+                        .to_string();
+                }
+            }
+            return;
+        }
+        if preview::is_safe_external_url(trimmed) {
+            if let Err(error) = open::that_detached(trimmed) {
+                self.notice = self
+                    .locale
+                    .format(M::OpenFailed, &[&trimmed, &error])
+                    .to_string();
+            }
+            return;
+        }
+        if preview::has_url_scheme(trimmed) {
+            return;
+        }
+        let path_part = trimmed.split(['#', '?']).next().unwrap_or(trimmed);
+        let decoded = preview::decode_percent(path_part);
+        let candidate = Path::new(decoded.as_ref());
+        let resolved = if candidate.is_absolute() {
+            Some(candidate.to_path_buf())
+        } else {
+            self.tabs[self.active]
+                .file
+                .as_ref()
+                .and_then(|(file, _)| file.parent())
+                .map(|dir| dir.join(candidate))
+        };
+        let Some(path) = resolved.filter(|path| path.is_file()) else {
+            self.notice = self.locale.format(M::LinkNotFound, &[&trimmed]).to_string();
+            return;
+        };
+        let external = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                [
+                    "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "pdf",
+                ]
+                .iter()
+                .any(|&kind| ext.eq_ignore_ascii_case(kind))
+            });
+        if external {
+            if let Err(error) = open::that_detached(&path) {
+                self.notice = self
+                    .locale
+                    .format(M::OpenFailed, &[&path.display(), &error])
+                    .to_string();
+            }
+        } else {
+            self.open(ui, path);
+        }
+    }
     fn command(&mut self, cmd: Command, ui: &mut Ui<'_>) {
         use Command::*;
         let tab = &mut self.tabs[self.active];
         let id = tab.id;
+        let full_preview = tab.preview_mode == PreviewMode::Full;
         match cmd {
             New => self.blank(),
             Open => self.open_dialog(ui),
@@ -1148,17 +1298,48 @@ impl Editor {
                 let n = self.tabs.len();
                 self.activate((self.active + if cmd == NextTab { 1 } else { n - 1 }) % n);
             }
-            Find => self.show_panel(Panel::Find),
-            Replace => self.show_panel(Panel::Replace),
+            Find | Replace | GoTo => {
+                if full_preview {
+                    self.set_preview_mode(PreviewMode::Split);
+                }
+                self.show_panel(match cmd {
+                    Find => Panel::Find,
+                    Replace => Panel::Replace,
+                    _ => Panel::Line,
+                });
+            }
             FindInDirectory => self.show_directory(),
-            Next | Previous => self.search_action(ui, SearchOp::Find(cmd == Next)),
-            GoTo => self.show_panel(Panel::Line),
+            Next | Previous => {
+                if full_preview {
+                    self.set_preview_mode(PreviewMode::Split);
+                }
+                self.search_action(ui, SearchOp::Find(cmd == Next));
+            }
             Help | MarkdownHelp | About => {
                 self.help = Some(cmd);
                 ui.open_dialog("help");
             }
             CheckUpdates => self.show_updates(ui),
+            MarkdownPreview => {
+                let next = if tab.preview_mode == PreviewMode::Split {
+                    PreviewMode::Source
+                } else {
+                    PreviewMode::Split
+                };
+                self.set_preview_mode(next);
+            }
+            MarkdownPreviewOnly => {
+                let next = if tab.preview_mode == PreviewMode::Full {
+                    PreviewMode::Source
+                } else {
+                    PreviewMode::Full
+                };
+                self.set_preview_mode(next);
+            }
             CaretAbove | CaretBelow => {
+                if full_preview {
+                    return;
+                }
                 let language = tab.language();
                 tab.view.add_caret(
                     &mut tab.doc,
@@ -1185,6 +1366,9 @@ impl Editor {
                 self.persist_prefs();
             }
             _ => {
+                if full_preview {
+                    return;
+                }
                 match cmd {
                     Undo => tab.doc.undo(),
                     Redo => tab.doc.redo(),

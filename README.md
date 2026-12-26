@@ -119,6 +119,7 @@ macOS 正式发布流程对两个架构分别使用 Developer ID Application 签
 
 - 打开 `.md`、`.markdown`、`.mdown` 或 `.mkd` 会自动启用 Markdown 高亮。通过“格式 → 语法高亮 → Markdown”可让未命名标签也使用 Markdown 模式。
 - 源码视图着色井号标题、列表与任务标记、引用、链接、强调、删除线和行内代码。顶层围栏代码块可用反引号或波浪号，并可加 `rust`、`python`、`js` 等语言标签。
+- 支持原生 CPU 渲染的 Markdown 实时预览：通过“视图 → Markdown 预览”（快捷键 `Mod+Shift+M`）或右上角分栏按钮开启左右分栏预览（可拖动分隔条），也可通过“视图 → 仅预览”进入居中阅读模式。预览支持标题与锚点跳转、GFM 表格、任务复选框点击同步回源码、提示块、嵌套列表与引用、144 种语言的代码块按需高亮与一键复制、本地 PNG 图片异步显示、双向滚动同步，以及大文档后台防抖解析与按需虚拟化渲染。
 - “帮助”菜单提供使用帮助、Markdown 语法速查和当前版本。按 F1 可打开使用帮助。
 
 ## 常用快捷键
@@ -139,7 +140,7 @@ Mod 在 Windows 和 Linux 上为 Ctrl，在 macOS 上为 Command。
 | 移除其他光标 | Esc |
 | 使用帮助 | F1 |
 | 缩进、减少缩进 | Tab、Shift+Tab |
-| 自动折行、放大、缩小、恢复字号 | Mod+Alt+W、Mod+=、Mod+-、Mod+0 |
+| 自动折行、Markdown 预览、放大、缩小、恢复字号 | Mod+Alt+W、Mod+Shift+M、Mod+=、Mod+-、Mod+0 |
 
 ## 配置与扩展
 

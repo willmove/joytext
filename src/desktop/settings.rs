@@ -127,6 +127,7 @@ impl DefaultEol {
 pub struct Settings {
     pub wrap: bool,
     pub numbers: bool,
+    pub preview_sync_scroll: bool,
     pub font_preset: FontPreset,
     pub font_family: String,
     pub font_size: u16,
@@ -154,6 +155,7 @@ impl Default for Settings {
         Self {
             wrap: false,
             numbers: true,
+            preview_sync_scroll: true,
             font_preset: FontPreset::Monospace,
             font_family: String::new(),
             font_size: FONT_SIZE_DEFAULT,

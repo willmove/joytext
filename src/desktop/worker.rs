@@ -1,21 +1,24 @@
-use cpui::Waker;
+use cpui::{Bitmap, Waker};
 use joytext::{
     directory::{self, DirectoryError, Hit, Results},
     document::Snapshot,
+    markdown::{self, PreviewDocument},
     search::{Matches, Query, SearchError},
     storage::{self, Expected, Fingerprint, Loaded},
 };
 use ropey::Rope;
 use std::{
-    io,
+    fs, io,
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
 };
+
+const MAX_IMAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum SearchOp {
@@ -34,6 +37,13 @@ pub struct SearchTask {
     pub cached: Option<Arc<Matches>>,
 }
 
+pub struct PreviewTask {
+    pub id: u64,
+    pub serial: u64,
+    pub generation: Arc<AtomicU64>,
+    pub snapshot: Snapshot,
+}
+
 pub enum Job {
     Open(PathBuf),
     Save {
@@ -44,6 +54,11 @@ pub enum Job {
     },
     Search(Box<SearchTask>),
     Directory(Box<DirectoryTask>),
+    Preview(Box<PreviewTask>),
+    LoadImage {
+        id: u64,
+        path: PathBuf,
+    },
 }
 
 pub struct DirectoryTask {
@@ -90,6 +105,17 @@ pub enum Completion {
     Directory {
         serial: u64,
         outcome: DirectoryOutcome,
+    },
+    Preview {
+        id: u64,
+        revision: u64,
+        serial: u64,
+        document: Arc<PreviewDocument>,
+    },
+    ImageLoaded {
+        id: u64,
+        path: PathBuf,
+        bitmap: Option<Bitmap>,
     },
 }
 /// Where jobs go: a thread of their own, or the caller's when the system refuses a new one, so
@@ -237,5 +263,35 @@ fn perform(job: Job) -> Option<Completion> {
                 outcome,
             }
         }
+        Job::Preview(task) => {
+            let cancelled = || task.serial != task.generation.load(Ordering::Relaxed);
+            if cancelled() {
+                return None;
+            }
+            let document = markdown::parse_rope(&task.snapshot.text, cancelled)?;
+            if cancelled() {
+                return None;
+            }
+            Completion::Preview {
+                id: task.id,
+                revision: task.snapshot.revision,
+                serial: task.serial,
+                document: Arc::new(document),
+            }
+        }
+        Job::LoadImage { id, path } => Completion::ImageLoaded {
+            id,
+            bitmap: load_png(&path),
+            path,
+        },
     })
+}
+
+fn load_png(path: &Path) -> Option<Bitmap> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_IMAGE_FILE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    Bitmap::from_png(&bytes).ok()
 }

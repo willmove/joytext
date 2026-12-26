@@ -304,4 +304,22 @@ messages! {
     NotRegularFile => ["This is not a regular file", "不是普通文件", "不是一般檔案", "通常のファイルではありません", "일반 파일이 아닙니다", "Ce n’est pas un fichier ordinaire", "Dies ist keine reguläre Datei", "No es un archivo normal"];
     FileTooLarge => ["JoyText opens files up to {0}", "JoyText 最多打开 {0} 的文件", "JoyText 最多開啟 {0} 的檔案", "JoyText で開けるのは {0} までのファイルです", "JoyText는 최대 {0} 크기의 파일을 엽니다", "JoyText ouvre les fichiers jusqu’à {0}", "JoyText öffnet Dateien bis {0}", "JoyText abre archivos de hasta {0}"];
     OutOfMemory => ["There is not enough memory to open this file", "内存不足，无法打开此文件", "記憶體不足，無法開啟此檔案", "メモリが不足しているため、このファイルを開けません", "메모리가 부족하여 이 파일을 열 수 없습니다", "La mémoire est insuffisante pour ouvrir ce fichier", "Der Arbeitsspeicher reicht nicht, um diese Datei zu öffnen", "No hay memoria suficiente para abrir este archivo"];
+    MarkdownPreview => ["Markdown Preview", "Markdown 预览", "Markdown 預覽", "Markdown プレビュー", "Markdown 미리보기", "Aperçu Markdown", "Markdown-Vorschau", "Vista previa de Markdown"];
+    MarkdownPreviewOnly => ["Preview Only", "仅预览", "僅預覽", "プレビューのみ", "미리보기만 보기", "Aperçu seul", "Nur Vorschau", "Solo vista previa"];
+    EditSource => ["Edit Source", "编辑源码", "編輯原始碼", "ソースを編集", "소스 편집", "Modifier la source", "Quelltext bearbeiten", "Editar código fuente"];
+    SplitPreview => ["Split Preview", "分栏预览", "分割預覽", "分割プレビュー", "분할 미리보기", "Aperçu partagé", "Geteilte Vorschau", "Vista dividida"];
+    ClosePreview => ["Close Preview", "关闭预览", "關閉預覽", "プレビューを閉じる", "미리보기 닫기", "Fermer l’aperçu", "Vorschau schließen", "Cerrar vista previa"];
+    SyncScroll => ["Sync Scroll", "同步滚动", "同步捲動", "スクロール同期", "스크롤 동기화", "Synchroniser le défilement", "Scrollen synchronisieren", "Sincronizar desplazamiento"];
+    PreviewEmpty => ["Start writing Markdown to see a live preview.", "输入 Markdown 内容即可在此实时预览。", "輸入 Markdown 內容即可在此即時預覽。", "Markdown を入力すると、ここにプレビューが表示されます。", "Markdown을 입력하면 여기에 실시간 미리보기가 표시됩니다.", "Saisissez du Markdown pour afficher un aperçu en direct.", "Schreiben Sie Markdown, um hier eine Live-Vorschau zu sehen.", "Escribe Markdown para ver una vista previa en directo."];
+    PreviewUpdating => ["Updating…", "正在更新…", "正在更新…", "更新中…", "업데이트 중…", "Mise à jour…", "Wird aktualisiert…", "Actualizando…"];
+    PreviewTruncated => ["Large document: showing the first {0} of the preview.", "文档较大：仅预览前 {0} 内容。", "文件較大：僅預覽前 {0} 內容。", "大きな文書のため、先頭 {0} のみプレビューしています。", "문서가 커서 앞부분 {0}만 미리보기로 표시합니다.", "Document volumineux : affichage des premiers {0} dans l’aperçu.", "Großes Dokument: Es werden die ersten {0} in der Vorschau angezeigt.", "Documento grande: se muestran los primeros {0} en la vista previa."];
+    CopyCode => ["Copy Code", "复制代码", "複製程式碼", "コードをコピー", "코드 복사", "Copier le code", "Code kopieren", "Copiar código"];
+    CodeCopied => ["Code copied to clipboard", "代码已复制到剪贴板", "程式碼已複製到剪貼簿", "コードをクリップボードにコピーしました", "코드를 클립보드에 복사했습니다", "Code copié dans le presse-papiers", "Code in die Zwischenablage kopiert", "Código copiado al portapapeles"];
+    AnchorNotFound => ["Heading “#{0}” was not found.", "未找到标题“#{0}”。", "找不到標題「#{0}」。", "見出し「#{0}」が見つかりません。", "제목 ‘#{0}’을(를) 찾을 수 없습니다.", "Le titre « #{0} » est introuvable.", "Überschrift „#{0}“ wurde nicht gefunden.", "No se encontró el título «#{0}»."];
+    LinkNotFound => ["Target file not found: {0}", "未找到目标文件：{0}", "找不到目標檔案：{0}", "リンク先のファイルが見つかりません：{0}", "대상 파일을 찾을 수 없습니다: {0}", "Fichier cible introuvable : {0}", "Zieldatei nicht gefunden: {0}", "No se encontró el archivo de destino: {0}"];
+    AlertNote => ["Note", "说明", "說明", "メモ", "참고", "Note", "Hinweis", "Nota"];
+    AlertTip => ["Tip", "提示", "提示", "ヒント", "팁", "Astuce", "Tipp", "Consejo"];
+    AlertImportant => ["Important", "重要", "重要", "重要", "중요", "Important", "Wichtig", "Importante"];
+    AlertWarning => ["Warning", "警告", "警告", "警告", "경고", "Avertissement", "Warnung", "Advertencia"];
+    AlertCaution => ["Caution", "注意", "注意", "注意", "주의", "Attention", "Vorsicht", "Precaución"];
 }

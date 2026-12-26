@@ -1418,3 +1418,181 @@ fn double_click_on_blank_tab_bar_area_opens_a_new_tab() {
     click_at(&mut d, next_blank, 7150);
     assert_eq!(d.app.tabs.len(), 3);
 }
+
+#[test]
+fn markdown_preview_split_full_live_edit_tasks_links_and_copy() {
+    let temp = tempfile::tempdir().unwrap();
+    let main_md = temp.path().join("guide.md");
+    let other_md = temp.path().join("other.md");
+    let png_path = temp.path().join("logo.png");
+    // Minimal valid 1x1 PNG.
+    const RED_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    fs::write(&png_path, RED_PNG).unwrap();
+    fs::write(&other_md, "# 另一个文档\n").unwrap();
+    fs::write(
+        &main_md,
+        "# 主标题\n\n- [ ] 待办事项\n\n参见 [说明文档](other.md) 与 [跳到末尾](#末尾)。\n\n```rust\nlet v = 7;\n```\n\n![红色图标](logo.png)\n\n## 末尾\n",
+    )
+    .unwrap();
+
+    let mut d = Desktop::new();
+    d.app.initial.push(main_md);
+    d.frame();
+    d.drain();
+    assert_eq!(d.app.tabs[0].language(), &syntax::MARKDOWN);
+    assert_eq!(d.app.tabs[0].preview_mode, PreviewMode::Source);
+    assert!(d.app.tabs[0].preview.is_none());
+
+    // Open Split Preview with Mod+Shift+M.
+    d.shortcut("mod-shift-m");
+    d.frame();
+    assert_eq!(d.app.tabs[0].preview_mode, PreviewMode::Split);
+    assert!(
+        d.ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.value() == Some("主标题"))
+    );
+
+    // Local PNG loads asynchronously in background and renders as an Image node.
+    d.wait_for(|d| {
+        d.ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.role() == Role::Image && n.label() == Some("红色图标"))
+    });
+
+    // Live edit updates preview immediately.
+    d.app.tabs[0].doc.move_to(0, false);
+    d.app.tabs[0].doc.insert("# 实时更新\n\n");
+    d.frame();
+    assert!(
+        d.ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.value() == Some("实时更新"))
+    );
+
+    // Toggling task checkbox in preview edits the Markdown source and supports Undo.
+    d.click("待办事项");
+    assert!(
+        d.app.tabs[0]
+            .doc
+            .text()
+            .to_string()
+            .contains("- [x] 待办事项")
+    );
+    d.key(Key::Undo);
+    assert!(
+        d.app.tabs[0]
+            .doc
+            .text()
+            .to_string()
+            .contains("- [ ] 待办事项")
+    );
+
+    // Clicking Copy Code copies the fenced code block contents.
+    d.click("复制代码");
+    assert!(d.app.notice.contains("代码已复制"));
+
+    // Clicking a relative Markdown link opens the target file in a new tab.
+    d.click("说明文档");
+    d.drain();
+    assert_eq!(d.app.tabs.len(), 2);
+    assert_eq!(d.app.active, 1);
+    assert!(d.app.tabs[1].doc.text().to_string().contains("另一个文档"));
+
+    // Switch back to tab 0 and test Preview Only mode + Find restoring Split mode.
+    d.app.activate(0);
+    d.frame();
+    d.click("视图");
+    d.click("仅预览");
+    assert_eq!(d.app.tabs[0].preview_mode, PreviewMode::Full);
+    let rev_before = d.app.tabs[0].doc.revision();
+    d.shortcut("mod-d");
+    assert_eq!(d.app.tabs[0].doc.revision(), rev_before);
+
+    d.shortcut("mod-f");
+    d.frame();
+    assert_eq!(d.app.tabs[0].preview_mode, PreviewMode::Split);
+    d.key(Key::Escape);
+
+    // Closing preview releases PreviewState completely.
+    d.shortcut("mod-shift-m");
+    d.frame();
+    assert_eq!(d.app.tabs[0].preview_mode, PreviewMode::Source);
+    assert!(d.app.tabs[0].preview.is_none());
+}
+
+#[test]
+fn markdown_preview_parses_large_documents_asynchronously() {
+    let mut d = Desktop::new();
+    let mut big = String::with_capacity(64 * 1024);
+    for i in 0..400 {
+        big.push_str(&format!(
+            "## Section {i}\n\nParagraph {i} with **bold**, *italic*, and `code_{i}` for async preview testing.\n\n"
+        ));
+    }
+    assert!(big.len() >= preview::SYNC_PARSE_LIMIT_BYTES);
+    d.app.tabs[0].doc = Document::new(&big, joytext::document::Encoding::Utf8);
+    d.app.tabs[0].language = Some(&syntax::MARKDOWN);
+    d.frame();
+
+    d.shortcut("mod-shift-m");
+    d.frame();
+    assert_eq!(d.app.tabs[0].preview_mode, PreviewMode::Split);
+    d.wait_for(|d| {
+        d.app.tabs[0]
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.initialized && p.doc.blocks.len() >= 800)
+    });
+    assert!(
+        d.ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.value() == Some("Section 0"))
+    );
+}
+
+#[test]
+#[ignore = "release-mode markdown preview timing"]
+fn markdown_preview_latency() {
+    let mut d = Desktop::new();
+    let readme = fs::read_to_string("README.md").unwrap();
+    d.app.tabs[0].doc = Document::new(&readme, joytext::document::Encoding::Utf8);
+    d.app.tabs[0].language = Some(&syntax::MARKDOWN);
+    d.shortcut("mod-shift-m");
+    d.frame();
+    d.frame();
+    let mut times = Vec::new();
+    for n in 0..120 {
+        let tab = &mut d.app.tabs[0];
+        let at = tab.doc.at_line_column(n % 40, 0);
+        tab.doc.move_to(at, false);
+        tab.view.reveal = true;
+        d.ctx.input.text.push('a');
+        let start = Instant::now();
+        d.frame();
+        d.frame();
+        times.push(start.elapsed().as_micros());
+        d.app.tabs[0].doc.undo();
+    }
+    times.sort_unstable();
+    println!(
+        "README.md ({} bytes) split preview / 120 live edit + present samples: median {} us, p95 {} us",
+        readme.len(),
+        times[60],
+        times[114]
+    );
+}

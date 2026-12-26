@@ -2,7 +2,9 @@ use super::{
     Editor, Panel, SearchOp, Target,
     commands::{self, Command},
     i18n::{InterfaceLanguage, Message as M},
+    preview::{PreviewEvents, PreviewMode, PreviewState},
     settings::Mode,
+    worker::Job,
 };
 use cpui::{Action, App, IconName, Key, Ui, Window};
 use joytext::{
@@ -170,6 +172,15 @@ impl Editor {
                             ui.menu_item(t(M::Wrap))
                                 .checked(self.prefs.wrap)
                                 .action(Command::Wrap);
+                            ui.menu_separator();
+                            let preview_mode = self.tabs[self.active].preview_mode;
+                            ui.menu_item(t(M::MarkdownPreview))
+                                .checked(preview_mode == PreviewMode::Split)
+                                .action(Command::MarkdownPreview);
+                            ui.menu_item(t(M::MarkdownPreviewOnly))
+                                .checked(preview_mode == PreviewMode::Full)
+                                .action(Command::MarkdownPreviewOnly);
+                            ui.menu_separator();
                             ui.submenu(t(M::Appearance)).children(|ui| {
                                 for (mode, title) in [
                                     (Mode::System, t(M::FollowSystem)),
@@ -200,7 +211,7 @@ impl Editor {
                                     }
                                 }
                             });
-                            commands::items(ui, &commands::VIEW[2..], locale);
+                            commands::items(ui, &commands::VIEW[4..], locale);
                             ui.submenu(t(M::OpenTabs)).children(|ui| {
                                 let mut index = self.active;
                                 for (i, tab) in self.tabs.iter().enumerate() {
@@ -222,11 +233,14 @@ impl Editor {
                     })
                 });
                 if ui.window_size().0 >= 720.0 {
+                    let active_tab = &self.tabs[self.active];
+                    let show_preview_btn = active_tab.language() == &syntax::MARKDOWN
+                        || active_tab.preview_mode != PreviewMode::Source;
+                    let preview_active = active_tab.preview_mode != PreviewMode::Source;
                     for (label, icon, cmd) in [
                         (t(M::OpenFile), IconName::FolderOpen, Command::Open),
                         (t(M::SaveFile), IconName::Save, Command::Save),
                         (t(M::SearchLabel), IconName::Search, Command::Find),
-                        (t(M::Preferences), IconName::Settings, Command::Preferences),
                     ] {
                         if ui
                             .button(label)
@@ -239,6 +253,35 @@ impl Editor {
                         {
                             ui.trigger(cmd);
                         }
+                    }
+                    if show_preview_btn {
+                        let label = t(M::MarkdownPreview);
+                        let button = ui
+                            .button(label)
+                            .icon(IconName::SplitView)
+                            .icon_only()
+                            .small()
+                            .tooltip(label);
+                        let clicked = if preview_active {
+                            button.outline().clicked()
+                        } else {
+                            button.ghost().clicked()
+                        };
+                        if clicked {
+                            ui.trigger(Command::MarkdownPreview);
+                        }
+                    }
+                    let prefs_label = t(M::Preferences);
+                    if ui
+                        .button(prefs_label)
+                        .icon(IconName::Settings)
+                        .icon_only()
+                        .ghost()
+                        .small()
+                        .tooltip(prefs_label)
+                        .clicked()
+                    {
+                        ui.trigger(Command::Preferences);
                     }
                 }
             });
@@ -542,6 +585,7 @@ impl App for Editor {
             .iter()
             .chain(&self.search_worker)
             .chain(&self.directory_worker)
+            .chain(&self.preview_worker)
             .flat_map(|w| w.results.try_iter())
             .collect();
         for result in completed {
@@ -562,25 +606,136 @@ impl App for Editor {
             }
             ui.separator();
             let locale = self.locale;
-            let tab = &mut self.tabs[self.active];
-            let language = tab.language();
+            let preview_mode = self.tabs[self.active].preview_mode;
             let focus = std::mem::take(&mut self.focus_editor);
-            let editor = ui.key(("document", tab.id), |ui| {
-                tab.view.show(
+            let mut pending_preview_job = None;
+            let mut preview_events = PreviewEvents::default();
+            let active_tab_id = self.tabs[self.active].id;
+
+            match preview_mode {
+                PreviewMode::Source => {
+                    let tab = &mut self.tabs[self.active];
+                    let language = tab.language();
+                    let editor = ui.key(("document", tab.id), |ui| {
+                        tab.view.show(
+                            ui,
+                            &mut tab.doc,
+                            &self.prefs,
+                            self.loaded_custom_font.as_deref(),
+                            language,
+                            focus,
+                            locale.text(M::Editor),
+                        )
+                    });
+                    ui.context_menu(&editor).children(|ui| {
+                        commands::items(ui, &commands::EDIT[..6], locale);
+                        ui.menu_separator();
+                        commands::items(ui, &commands::SEARCH[..2], locale);
+                    });
+                }
+                PreviewMode::Split => {
+                    if self.preview_width <= 0.0 {
+                        self.preview_width = (ui.window_size().0 * 0.5).clamp(220.0, 640.0);
+                    }
+                    let tab = &mut self.tabs[self.active];
+                    let language = tab.language();
+                    let prefs = &self.prefs;
+                    let custom_font = self.loaded_custom_font.as_deref();
+                    let preview_width = &mut self.preview_width;
+                    let prev_rev = tab.doc.revision();
+                    let base_dir = tab
+                        .file
+                        .as_ref()
+                        .and_then(|(path, _)| path.parent().map(std::path::Path::to_path_buf));
+                    ui.resizable(preview_width)
+                        .size_second()
+                        .min(180)
+                        .min_rest(180)
+                        .first(|ui| {
+                            let editor = ui.key(("document", tab.id), |ui| {
+                                tab.view.show(
+                                    ui,
+                                    &mut tab.doc,
+                                    prefs,
+                                    custom_font,
+                                    language,
+                                    focus,
+                                    locale.text(M::Editor),
+                                )
+                            });
+                            ui.context_menu(&editor).children(|ui| {
+                                commands::items(ui, &commands::EDIT[..6], locale);
+                                ui.menu_separator();
+                                commands::items(ui, &commands::SEARCH[..2], locale);
+                            });
+                        })
+                        .second(|ui| {
+                            let doc_changed = tab.doc.revision() != prev_rev;
+                            let top_line = tab.view.top_line();
+                            let preview = tab
+                                .preview
+                                .get_or_insert_with(|| Box::new(PreviewState::default()));
+                            pending_preview_job = preview.sync_document(ui, tab.id, &tab.doc);
+                            preview_events = ui.key(("preview", tab.id), |ui| {
+                                preview.show(
+                                    ui,
+                                    PreviewMode::Split,
+                                    prefs,
+                                    locale,
+                                    base_dir.as_deref(),
+                                    top_line,
+                                    doc_changed,
+                                )
+                            });
+                        });
+                }
+                PreviewMode::Full => {
+                    let tab = &mut self.tabs[self.active];
+                    let prefs = &self.prefs;
+                    let top_line = tab.view.top_line();
+                    let base_dir = tab
+                        .file
+                        .as_ref()
+                        .and_then(|(path, _)| path.parent().map(std::path::Path::to_path_buf));
+                    let preview = tab
+                        .preview
+                        .get_or_insert_with(|| Box::new(PreviewState::default()));
+                    pending_preview_job = preview.sync_document(ui, tab.id, &tab.doc);
+                    preview_events = ui.key(("preview", tab.id), |ui| {
+                        preview.show(
+                            ui,
+                            PreviewMode::Full,
+                            prefs,
+                            locale,
+                            base_dir.as_deref(),
+                            top_line,
+                            false,
+                        )
+                    });
+                }
+            }
+
+            if let Some(job) = pending_preview_job {
+                self.submit(ui, job);
+            }
+            for path in preview_events.load_images {
+                self.submit(
                     ui,
-                    &mut tab.doc,
-                    &self.prefs,
-                    self.loaded_custom_font.as_deref(),
-                    language,
-                    focus,
-                    locale.text(M::Editor),
-                )
-            });
-            ui.context_menu(&editor).children(|ui| {
-                commands::items(ui, &commands::EDIT[..6], locale);
-                ui.menu_separator();
-                commands::items(ui, &commands::SEARCH[..2], locale);
-            });
+                    Job::LoadImage {
+                        id: active_tab_id,
+                        path,
+                    },
+                );
+            }
+            if let Some(line) = preview_events.scroll_editor_to {
+                let tab = &mut self.tabs[self.active];
+                let total = tab.doc.text().len_lines();
+                tab.view.set_top_line(line, total);
+                ui.request_repaint();
+            }
+            if let Some(action) = preview_events.action {
+                self.handle_preview_action(ui, action);
+            }
             self.status(ui);
         });
         if self.closing.is_none() {

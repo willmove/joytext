@@ -76,6 +76,18 @@ const BAR: f32 = 10.0;
 const EXTRA_KEYS: &[Key] = &[Key::PageUp, Key::PageDown, Key::Tab, Key::Escape];
 
 impl View {
+    pub(super) fn top_line(&self) -> usize {
+        self.top.line
+    }
+
+    pub(super) fn set_top_line(&mut self, line: usize, total_lines: usize) {
+        self.top = Row {
+            line: line.min(total_lines.saturating_sub(1)),
+            part: 0,
+        };
+        self.reveal = false;
+    }
+
     #[cfg(test)]
     pub(super) fn line_height(&self) -> f32 {
         self.geometry.line_h
@@ -1040,7 +1052,7 @@ fn paint_text(
     }
 }
 
-fn token_color(theme: &Theme, token: Option<Token>) -> Color {
+pub(super) fn token_color(theme: &Theme, token: Option<Token>) -> Color {
     let (light, dark) = match token {
         Some(Token::Heading | Token::Marker) => return theme.accent,
         Some(Token::Comment) => return theme.muted_foreground,

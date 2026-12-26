@@ -673,3 +673,227 @@ fn grammar_fences_keep_multiline_state_across_random_access_and_undo() {
     cache.update(&doc, &MARKDOWN);
     assert_eq!(tokens(&mut cache, &doc, 97)[0].1, Token::Comment);
 }
+
+#[test]
+fn markdown_preview_parses_blocks_inline_styles_tables_alerts_and_anchors() {
+    use joytext::markdown::{
+        self, AlertKind, BlockKind, ColumnAlign, ListMarker, MAX_PREVIEW_BYTES,
+    };
+    use joytext::syntax::{self, Token};
+    use ropey::Rope;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let sample = concat!(
+        "# JoyText 预览 {#intro}\r\n",
+        "\r\n",
+        "<img src=\"assets/joytext-window.png\" alt=\"应用图标\" width=\"96\">\r\n",
+        "\r\n",
+        "段落含 **粗体**、*斜体*、~~删除~~、`code`、[链接](docs/SPEC.md) 和脚注[^1]。\r\n",
+        "\r\n",
+        "## 小节\r\n",
+        "## 小节\r\n",
+        "\r\n",
+        "> [!TIP]\r\n",
+        "> 嵌套提示\r\n",
+        "> > 第二层引用\r\n",
+        "\r\n",
+        "- [x] 已完成\r\n",
+        "- [ ] 待办\r\n",
+        "  - 嵌套无序\r\n",
+        "\r\n",
+        "    3. 嵌套编号\r\n",
+        "    4. 第二项\r\n",
+        "\r\n",
+        "| 列A | 列B | 列C |\r\n",
+        "| :--- | :---: | ---: |\r\n",
+        "| **左** | 中 | `右` |\r\n",
+        "\r\n",
+        "```rust\r\n",
+        "let x = 42;\r\n",
+        "```\r\n",
+        "\r\n",
+        "---\r\n",
+        "\r\n",
+        "![截图](docs/windows-desktop.png)\r\n",
+        "\r\n",
+        "[^1]: 脚注说明\r\n",
+    );
+
+    let parsed = markdown::parse(sample);
+    assert!(!parsed.truncated);
+    assert_eq!(parsed.anchor_block("#intro"), Some(0));
+    assert_eq!(parsed.anchor_block("joytext-预览"), Some(0));
+    let first_sec = parsed.anchor_block("小节").unwrap();
+    let second_sec = parsed.anchor_block("小节-1").unwrap();
+    assert!(second_sec > first_sec);
+    assert!(parsed.anchor_block("fn:1").is_some());
+
+    // Monotonic source lines for binary search scroll sync.
+    assert!(
+        parsed
+            .blocks
+            .windows(2)
+            .all(|w| w[0].lines.start <= w[1].lines.start && w[0].lines.start < w[0].lines.end)
+    );
+
+    // HTML <img> parsed as standalone Image block with width hint.
+    assert!(parsed.blocks.iter().any(|b| matches!(
+        &b.kind,
+        BlockKind::Image { src, alt, width_hint: Some(96), .. }
+            if src == "assets/joytext-window.png" && alt == "应用图标"
+    )));
+
+    // Markdown image parsed as standalone Image block.
+    assert!(parsed.blocks.iter().any(|b| matches!(
+        &b.kind,
+        BlockKind::Image { src, alt, width_hint: None, .. }
+            if src == "docs/windows-desktop.png" && alt == "截图"
+    )));
+
+    // Inline runs preserve bold, italic, strikethrough, code, link, footnote ref.
+    let para = parsed
+        .blocks
+        .iter()
+        .find_map(|b| match &b.kind {
+            BlockKind::Paragraph(runs) if runs.iter().any(|r| r.text.contains("段落含")) => {
+                Some(runs)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(para.iter().any(|r| r.style.bold && r.text == "粗体"));
+    assert!(para.iter().any(|r| r.style.italic && r.text == "斜体"));
+    assert!(
+        para.iter()
+            .any(|r| r.style.strikethrough && r.text == "删除")
+    );
+    assert!(para.iter().any(|r| r.style.code && r.text == "code"));
+    assert!(para.iter().any(|r| {
+        r.text == "链接"
+            && r.link
+                .and_then(|i| parsed.links.get(i as usize))
+                .map(String::as_str)
+                == Some("docs/SPEC.md")
+    }));
+    assert!(para.iter().any(|r| r.footnote_ref && r.text == "[1]"));
+
+    // GFM Alert + nested blockquote depth.
+    assert!(parsed.blocks.iter().any(|b| {
+        matches!(b.kind, BlockKind::AlertHeader(AlertKind::Tip))
+            && b.quote_depth == 1
+            && b.alert == Some(AlertKind::Tip)
+    }));
+    assert!(parsed.blocks.iter().any(|b| {
+        b.quote_depth == 2
+            && matches!(&b.kind, BlockKind::Paragraph(runs) if runs.iter().any(|r| r.text.contains("第二层引用")))
+    }));
+
+    // Task list source_range points directly to `[x]` and `[ ]` bytes.
+    let tasks: Vec<_> = parsed
+        .blocks
+        .iter()
+        .filter_map(|b| match &b.marker {
+            Some(ListMarker::Task {
+                checked,
+                source_range,
+            }) => Some((*checked, &sample[source_range.clone()])),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tasks, [(true, "[x]"), (false, "[ ]")]);
+
+    // Nested ordered list starts at 3, 4.
+    let ordered: Vec<_> = parsed
+        .blocks
+        .iter()
+        .filter_map(|b| match b.marker {
+            Some(ListMarker::Ordered(n)) => Some((b.list_depth, n)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ordered, [(3, 3), (3, 4)]);
+
+    // Table alignments and cells.
+    let table = parsed
+        .blocks
+        .iter()
+        .find_map(|b| match &b.kind {
+            BlockKind::Table {
+                alignments,
+                headers,
+                rows,
+                has_header,
+                is_last,
+                ..
+            } => Some((alignments, headers, rows, *has_header, *is_last)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        table.0,
+        &[ColumnAlign::Left, ColumnAlign::Center, ColumnAlign::Right]
+    );
+    assert_eq!(table.1.len(), 3);
+    assert_eq!(table.2.len(), 1);
+    assert!(table.3 && table.4);
+
+    // Code block highlighting & long code block chunking + reassembly.
+    let lang = syntax::for_fence("rust");
+    let hl = syntax::highlight_lines("let x = 42;", lang);
+    assert!(hl[0].iter().any(|(_, tok)| *tok == Token::Keyword));
+    assert!(hl[0].iter().any(|(_, tok)| *tok == Token::Number));
+
+    let long_code = format!(
+        "```python\n{}```\n",
+        (0..100).map(|i| format!("x = {i}\n")).collect::<String>()
+    );
+    let chunked = markdown::parse(&long_code);
+    let code_chunks: Vec<_> = chunked
+        .blocks
+        .iter()
+        .filter_map(|b| match &b.kind {
+            BlockKind::CodeBlock {
+                group,
+                is_first,
+                is_last,
+                ..
+            } => Some((*group, *is_first, *is_last)),
+            _ => None,
+        })
+        .collect();
+    assert!(code_chunks.len() >= 4);
+    assert!(code_chunks[0].1 && !code_chunks[0].2);
+    assert!(!code_chunks.last().unwrap().1 && code_chunks.last().unwrap().2);
+    let joined = chunked.code_group_text(code_chunks[0].0);
+    assert_eq!(joined.lines().count(), 100);
+    assert!(joined.starts_with("x = 0\n") && joined.ends_with("x = 99"));
+
+    // Huge table chunking keeps virtualization bounded.
+    let mut big_table = String::from("| k | v |\n| - | - |\n");
+    for i in 0..80 {
+        big_table.push_str(&format!("| r{i} | v{i} |\n"));
+    }
+    let chunked_table = markdown::parse(&big_table);
+    let table_blocks = chunked_table
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.kind, BlockKind::Table { .. }))
+        .count();
+    assert!(table_blocks >= 3);
+
+    // Cancellation stops parsing early.
+    let big_md = "段落内容 **加粗** 和 `code`\n\n".repeat(400);
+    let checks = AtomicUsize::new(0);
+    let cancelled =
+        markdown::parse_cancellable(&big_md, || checks.fetch_add(1, Ordering::Relaxed) >= 1);
+    assert!(cancelled.is_none());
+
+    // Rope larger than MAX_PREVIEW_BYTES truncates cleanly without OOM.
+    let line = "- item line 0123456789abcdef\n";
+    let huge = line.repeat((MAX_PREVIEW_BYTES / line.len()) + 500);
+    let rope = Rope::from_str(&huge);
+    let truncated = markdown::parse_rope(&rope, || false).unwrap();
+    assert!(truncated.truncated);
+    assert!(truncated.source_bytes <= MAX_PREVIEW_BYTES);
+    assert!(!truncated.blocks.is_empty());
+}
