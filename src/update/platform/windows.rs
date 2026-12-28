@@ -1,5 +1,5 @@
 use super::*;
-use std::{ffi::OsString, fs, os::windows::ffi::OsStrExt, thread};
+use std::{ffi::OsString, fs, os::windows::ffi::OsStrExt, thread, time::Duration};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},

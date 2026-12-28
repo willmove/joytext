@@ -1420,6 +1420,36 @@ fn double_click_on_blank_tab_bar_area_opens_a_new_tab() {
 }
 
 #[test]
+fn markdown_footnote_clicks_reach_the_end_and_return_to_the_reference() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("notes.md");
+    let body = "中间段落\n\n".repeat(70);
+    fs::write(
+        &path,
+        format!("正文[^ref]。\n\n[^ref]: 注释\n\n{body}## 尾部"),
+    )
+    .unwrap();
+    let mut d = Desktop::new();
+    d.app.initial.push(path);
+    d.frame();
+    d.drain();
+    d.shortcut("mod-shift-m");
+    d.frame();
+    let visible = |d: &Desktop, name: &str| {
+        d.ctx.accessibility().nodes.iter().any(|(_, node)| {
+            node.label() == Some(name)
+                && node.bounds().is_some_and(|r| r.y0 < 520.0 && r.y1 > 100.0)
+        })
+    };
+    assert!(visible(&d, "[1]"));
+    d.click("[1]");
+    d.wait_for(|d| visible(d, "  ↩"));
+    assert!(!visible(&d, "[1]"));
+    d.click("  ↩");
+    d.wait_for(|d| visible(d, "[1]"));
+}
+
+#[test]
 fn markdown_preview_split_full_live_edit_tasks_links_and_copy() {
     let temp = tempfile::tempdir().unwrap();
     let main_md = temp.path().join("guide.md");
@@ -1526,11 +1556,159 @@ fn markdown_preview_split_full_live_edit_tasks_links_and_copy() {
     assert_eq!(d.app.tabs[0].preview_mode, PreviewMode::Split);
     d.key(Key::Escape);
 
-    // Closing preview releases PreviewState completely.
+    // The source tab no longer has an active preview.
     d.shortcut("mod-shift-m");
     d.frame();
     assert_eq!(d.app.tabs[0].preview_mode, PreviewMode::Source);
     assert!(d.app.tabs[0].preview.is_none());
+}
+
+#[test]
+fn markdown_split_tracks_window_width_and_user_drag() {
+    let mut d = Desktop::new();
+    d.app.tabs[0].doc = Document::new("# Split", joytext::document::Encoding::Utf8);
+    d.app.tabs[0].language = Some(&syntax::MARKDOWN);
+    d.shortcut("mod-shift-m");
+    let resize = |d: &mut Desktop, width: f32, fraction: f32| {
+        d.screen = Offscreen::with_fonts(width, 520.0, 1.0, &settings::start_fonts()).unwrap();
+        for _ in 0..3 {
+            d.frame();
+        }
+        let divider = d
+            .ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Splitter)
+            .and_then(|(_, n)| n.bounds())
+            .unwrap();
+        let pane = width - divider.x1 as f32;
+        let span = width - (divider.x1 - divider.x0) as f32;
+        assert!(
+            (pane - span * fraction).abs() <= 1.0,
+            "width {width} splitter {divider:?}"
+        );
+        ((divider.x0 + divider.x1) * 0.5) as f32
+    };
+    resize(&mut d, 860.0, 0.5);
+    resize(&mut d, 2229.0, 0.5);
+    let x = resize(&mut d, 1005.0, 0.5);
+    d.ctx.input.pointer = Some((x, 300.0));
+    d.ctx.input.pressed = true;
+    d.ctx.input.down = true;
+    d.frame();
+    d.ctx.input.pointer = Some((x + 150.0, 300.0));
+    d.frame();
+    d.ctx.input.down = false;
+    d.ctx.input.released = true;
+    d.frame();
+    resize(&mut d, 1805.0, 0.35);
+    resize(&mut d, 805.0, 0.35);
+}
+
+#[test]
+fn markdown_reopen_reuses_only_the_unmodified_tab() {
+    let mut d = Desktop::new();
+    d.app.tabs[0].doc = Document::new("# First", joytext::document::Encoding::Utf8);
+    d.app.tabs[0].language = Some(&syntax::MARKDOWN);
+    let toggle = |d: &mut Desktop| {
+        d.shortcut("mod-shift-m");
+        d.frame();
+    };
+    toggle(&mut d);
+    let original = d.app.tabs[0].preview.as_ref().unwrap().doc.clone();
+    toggle(&mut d);
+    toggle(&mut d);
+    assert!(std::sync::Arc::ptr_eq(
+        &original,
+        &d.app.tabs[0].preview.as_ref().unwrap().doc
+    ));
+    toggle(&mut d);
+    d.app.tabs[0].doc.insert("Changed ");
+    toggle(&mut d);
+    assert!(!std::sync::Arc::ptr_eq(
+        &original,
+        &d.app.tabs[0].preview.as_ref().unwrap().doc
+    ));
+    toggle(&mut d);
+    d.app.blank();
+    d.app.tabs[1].language = Some(&syntax::MARKDOWN);
+    d.app.tabs[1].doc.insert("# Second");
+    d.frame();
+    toggle(&mut d);
+    assert!(
+        d.ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.value() == Some("Second"))
+    );
+}
+
+#[test]
+fn markdown_large_images_shrink_after_returning_to_split_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("images.md");
+    fs::write(dir.path().join("wide.svg"), r#"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="450"><rect width="800" height="450"/></svg>"#).unwrap();
+    fs::write(&path, "![wide](wide.svg)").unwrap();
+    let mut d = Desktop::new();
+    d.app.initial.push(path);
+    d.frame();
+    d.drain();
+    d.app.set_preview_mode(PreviewMode::Full);
+    let bounds = |d: &Desktop| {
+        d.ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Image && node.label() == Some("wide"))
+            .and_then(|(_, node)| node.bounds())
+    };
+    d.wait_for(|d| bounds(d).is_some());
+    let wide = bounds(&d).unwrap();
+    assert!(wide.x1 - wide.x0 > 700.0);
+    d.app.set_preview_mode(PreviewMode::Split);
+    for width in [430.0, 315.0, 550.0] {
+        d.app.preview_fraction = width / (860.0 - 5.0);
+        for _ in 0..3 {
+            d.frame();
+        }
+        let r = bounds(&d).unwrap();
+        let (w, h) = (r.x1 - r.x0, r.y1 - r.y0);
+        assert!(
+            w <= f64::from(width) - 40.0 && w > f64::from(width) - 70.0,
+            "image {w} x {h} in pane {width}"
+        );
+        assert!((h - w * 450.0 / 800.0).abs() < 1.0);
+    }
+}
+
+#[test]
+fn markdown_images_keep_their_position_when_expanding_the_preview() {
+    let mut d = Desktop::new();
+    let mut source = "above\n\n".repeat(64);
+    source.push_str("![test image](missing.png)\n\n## Image section\n\n");
+    source.push_str(&"below\n\n".repeat(64));
+    d.app.tabs[0].doc = Document::new(&source, joytext::document::Encoding::Utf8);
+    d.app.tabs[0].language = Some(&syntax::MARKDOWN);
+    d.shortcut("mod-shift-m");
+    d.frame();
+    d.app.tabs[0].preview.as_mut().unwrap().pending_jump = Some(64);
+    let visible = |d: &Desktop| {
+        d.ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.value() == Some("Image section"))
+    };
+    d.wait_for(visible);
+    for mode in [PreviewMode::Full, PreviewMode::Split] {
+        d.app.set_preview_mode(mode);
+        d.frame();
+        d.frame();
+        d.frame();
+        assert!(visible(&d), "switching modes lost the image section");
+    }
 }
 
 #[test]
@@ -1550,6 +1728,14 @@ fn markdown_preview_parses_large_documents_asynchronously() {
     d.shortcut("mod-shift-m");
     d.frame();
     assert_eq!(d.app.tabs[0].preview_mode, PreviewMode::Split);
+    // The first page must already be on screen before the worker's result.
+    assert!(
+        d.ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.value() == Some("Section 0"))
+    );
     d.wait_for(|d| {
         d.app.tabs[0]
             .preview
@@ -1563,6 +1749,141 @@ fn markdown_preview_parses_large_documents_asynchronously() {
             .iter()
             .any(|(_, n)| n.value() == Some("Section 0"))
     );
+}
+
+#[test]
+#[ignore = "release-mode scroll timing with 48 large local JPEGs"]
+fn markdown_preview_image_scroll_times() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut source = String::new();
+    // Vary the colour and path of every image. File generation is outside the timing.
+    for i in 0..48 {
+        let path = root.join(format!("frame-{i}.jpg"));
+        let rgb = image::RgbImage::from_fn(1600, 900, |x, y| {
+            image::Rgb([
+                (x / 7 + i * 5) as u8,
+                (y / 4 + i * 11) as u8,
+                ((x + y) / 10) as u8,
+            ])
+        });
+        rgb.save(&path).unwrap();
+        source.push_str(&format!("## Frame {i}\n\n![photo-{i}](frame-{i}.jpg)\n\n"));
+    }
+    let path = root.join("gallery.md");
+    fs::write(&path, source).unwrap();
+    let mut d = Desktop::new();
+    d.app.initial.push(path);
+    d.frame();
+    d.drain();
+    let ready = |d: &Desktop, label: &str| {
+        d.ctx.accessibility().nodes.iter().any(|(_, n)| {
+            n.role() == Role::Image
+                && n.label() == Some(label)
+                && n.bounds().is_some_and(|r| r.y0 < 520.0 && r.y1 > 100.0)
+        })
+    };
+    let start = Instant::now();
+    d.shortcut("mod-shift-m");
+    d.frame();
+    let first = start.elapsed();
+    d.wait_for(|d| ready(d, "photo-0"));
+    println!(
+        "gallery first frame {first:?}, first JPEG {:?}",
+        start.elapsed()
+    );
+    let mut frames = Vec::new();
+    for pass in 0..2 {
+        let mut hits = 0;
+        for i in 0..46 {
+            let n = if pass == 0 { i } else { 45 - i };
+            let label = format!("photo-{n}");
+            d.app.tabs[0].preview.as_mut().unwrap().pending_jump = Some(2 * n);
+            let start = Instant::now();
+            d.frame();
+            d.frame();
+            frames.push(start.elapsed().as_micros());
+            hits += usize::from(ready(&d, &label));
+            std::thread::sleep(Duration::from_millis(16).saturating_sub(start.elapsed()));
+        }
+        println!("pass {pass} target image ready on arrival {hits}/46");
+    }
+    frames.sort_unstable();
+    println!(
+        "jump + present median {} us, p95 {} us, max {} us",
+        frames[46], frames[87], frames[91]
+    );
+    if std::env::var_os("JOYTEXT_KEEP_GALLERY").is_some() {
+        println!("gallery folder {}", temp.keep().display());
+    }
+}
+
+#[test]
+#[ignore = "release-mode preview opening and refresh timing"]
+fn markdown_preview_opening_times() {
+    let mut d = Desktop::new();
+    let path = std::env::var("JOYTEXT_PREVIEW_SAMPLE").unwrap_or("README.md".into());
+    let source = fs::read_to_string(path).unwrap();
+    d.app.tabs[0].doc = Document::new(&source, joytext::document::Encoding::Utf8);
+    d.app.tabs[0].language = Some(&syntax::MARKDOWN);
+    d.frame();
+    let start = Instant::now();
+    d.shortcut("mod-shift-m");
+    d.frame();
+    println!(
+        "split preview, {} bytes, first open and present {:?}",
+        source.len(),
+        start.elapsed()
+    );
+    let mut samples = Vec::new();
+    for _ in 0..40 {
+        d.shortcut("mod-shift-m");
+        d.frame();
+        let start = Instant::now();
+        d.shortcut("mod-shift-m");
+        d.frame();
+        samples.push(start.elapsed());
+    }
+    samples.sort_unstable();
+    println!("reopen median {:?}, p95 {:?}", samples[20], samples[38]);
+    d.shortcut("mod-shift-m");
+    let big =
+        "## Section\n\nA paragraph with **bold text**, *emphasis*, and [a link](example.md).\n\n"
+            .repeat(12000);
+    // Real file opens get a fresh tab identity, even when both revisions are zero.
+    d.app.blank();
+    let next = &mut d.app.tabs[d.app.active];
+    next.doc = Document::new(&big, joytext::document::Encoding::Utf8);
+    next.language = Some(&syntax::MARKDOWN);
+    d.frame();
+    let current = |d: &Desktop| {
+        let tab = &d.app.tabs[d.app.active];
+        tab.preview
+            .as_ref()
+            .is_some_and(|p| p.initialized && p.revision == tab.doc.revision())
+    };
+    let start = Instant::now();
+    d.shortcut("mod-shift-m");
+    d.wait_for(|d| {
+        d.ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.value() == Some("Section"))
+    });
+    let first = start.elapsed();
+    d.wait_for(current);
+    println!(
+        "{} bytes, first heading {:?}, full parse {:?}",
+        big.len(),
+        first,
+        start.elapsed()
+    );
+    d.app.tabs[d.app.active].doc.insert("Z");
+    let start = Instant::now();
+    d.frame();
+    d.wait_for(current);
+    println!("large edit {:?}", start.elapsed());
 }
 
 #[test]

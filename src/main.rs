@@ -2,6 +2,7 @@
 
 mod desktop;
 mod display;
+mod http;
 mod report;
 mod update;
 

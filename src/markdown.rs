@@ -2,13 +2,18 @@ use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
 };
 use ropey::Rope;
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 use unicode_width::UnicodeWidthStr;
+
+mod footnotes;
+mod html;
 
 /// Upper bound of source bytes parsed into the preview to keep memory and CPU bounded on huge files.
 pub const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 
 const CODE_CHUNK_LINES: usize = 32;
+pub const MAX_DIAGRAM_BYTES: usize = 16 * 1024;
+pub const MAX_DIAGRAM_LINES: usize = 128;
 const TABLE_CHUNK_ROWS: usize = 32;
 const TABLE_SPLIT_THRESHOLD: usize = 48;
 const CANCEL_CHECK_MASK: usize = 511;
@@ -64,11 +69,25 @@ pub struct InlineStyle {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InlineRun {
+    /// Also serves as the selectable fallback while an object loads or if it fails.
     pub text: String,
+    pub object: Option<InlineObject>,
     pub style: InlineStyle,
     /// Index into [`PreviewDocument::links`].
     pub link: Option<u32>,
     pub footnote_ref: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InlineObject {
+    Math {
+        display: bool,
+    },
+    Image {
+        src: String,
+        width_hint: Option<u32>,
+        height_hint: Option<u32>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,8 +132,9 @@ pub enum BlockKind {
         title: String,
         link: Option<u32>,
         width_hint: Option<u32>,
+        height_hint: Option<u32>,
     },
-    FootnoteHeader(String),
+    FootnoteDivider,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,10 +142,14 @@ pub struct Block {
     /// 0-based inclusive..exclusive logical line range in source Markdown.
     pub lines: Range<usize>,
     pub quote_depth: u8,
+    /// Outer bars shared with the preceding block, excluding adjacent independent quotes.
+    pub quote_join: u8,
+    pub footnote_number: Option<usize>,
     pub alert: Option<AlertKind>,
     pub list_depth: u8,
     pub marker: Option<ListMarker>,
     pub continuation: bool,
+    pub centered: bool,
     pub kind: BlockKind,
 }
 
@@ -133,9 +157,12 @@ pub struct Block {
 pub struct PreviewDocument {
     pub blocks: Vec<Block>,
     pub links: Vec<String>,
+    pub has_remote_images: bool,
     pub anchors: Vec<(String, usize)>,
     pub truncated: bool,
     pub source_bytes: usize,
+    /// Endnotes retain their definition lines, outside the monotonic body index.
+    pub footnotes_start: Option<usize>,
 }
 
 impl PreviewDocument {
@@ -144,10 +171,9 @@ impl PreviewDocument {
         if self.blocks.is_empty() {
             return 0;
         }
-        self.blocks
-            .partition_point(|block| block.lines.start <= line)
+        let body = &self.blocks[..self.footnotes_start.unwrap_or(self.blocks.len())];
+        body.partition_point(|block| block.lines.start <= line)
             .saturating_sub(1)
-            .min(self.blocks.len() - 1)
     }
 
     /// Finds the target block index for a `#fragment` anchor.
@@ -239,18 +265,54 @@ fn parse_cancellable_dyn(source: &str, cancel: &dyn Fn() -> bool) -> Option<Prev
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_GFM
+        | Options::ENABLE_MATH
         | Options::ENABLE_HEADING_ATTRIBUTES;
     let mut builder = Builder::new(source);
-    for (step, (event, range)) in Parser::new_ext(source, options)
+    // Only front matter is metadata. The same delimiters in the body are ordinary rules.
+    let offset = if let Some((yaml, end)) = front_matter(source) {
+        builder.flush_code_block("yaml".into(), yaml.to_owned(), 0..end);
+        end
+    } else {
+        0
+    };
+    for (step, (event, range)) in Parser::new_ext(&source[offset..], options)
         .into_offset_iter()
         .enumerate()
     {
         if step & CANCEL_CHECK_MASK == 0 && cancel() {
             return None;
         }
-        builder.push_event(event, range);
+        builder.push_event(event, range.start + offset..range.end + offset);
     }
     Some(builder.finish())
+}
+
+fn front_matter(source: &str) -> Option<(&str, usize)> {
+    let mut lines = source.split_inclusive('\n');
+    let first = lines.next()?;
+    if first.trim_end() != "---" {
+        return None;
+    }
+    let mut end = first.len();
+    for line in lines {
+        if matches!(line.trim_end(), "---" | "...") {
+            let yaml = &source[first.len()..end];
+            return yaml
+                .lines()
+                .any(|s| {
+                    s.split_once(':').is_some_and(|(key, value)| {
+                        !key.trim().is_empty()
+                            && (value.is_empty() || value.starts_with(char::is_whitespace))
+                    })
+                })
+                .then_some((yaml, end + line.len()));
+        }
+        if end == first.len() && line.trim().is_empty() {
+            break;
+        }
+        end += line.len();
+    }
+    None
 }
 
 struct ListFrame {
@@ -260,11 +322,13 @@ struct ListFrame {
 }
 
 struct CapturedImage {
+    range: Range<usize>,
     src: String,
     alt: String,
     title: String,
     link: Option<u32>,
     width_hint: Option<u32>,
+    height_hint: Option<u32>,
 }
 
 enum InlineItem {
@@ -288,17 +352,20 @@ struct Builder {
     blocks: Vec<Block>,
     links: Vec<String>,
     anchors: Vec<(String, usize)>,
-    slug_counts: Vec<(String, usize)>,
+    slug_counts: HashMap<String, usize>,
     last_start_line: usize,
     next_code_group: usize,
 
     quote_stack: Vec<Option<AlertKind>>,
+    quote_join: u8,
+    notes: footnotes::Notes,
     list_stack: Vec<ListFrame>,
 
     strong: usize,
     emphasis: usize,
     strikethrough: usize,
     html_code: usize,
+    centered: bool,
     link_stack: Vec<u32>,
 
     heading: Option<(u8, Option<String>, Range<usize>)>,
@@ -306,6 +373,7 @@ struct Builder {
     inline_items: Vec<InlineItem>,
     inline_range: Option<Range<usize>>,
     image_capture: Option<CapturedImage>,
+    has_remote_images: bool,
 
     code_block: Option<(String, String, Range<usize>)>,
     html_block: Option<(String, Range<usize>)>,
@@ -320,21 +388,25 @@ impl Builder {
             blocks: Vec::new(),
             links: Vec::new(),
             anchors: Vec::new(),
-            slug_counts: Vec::new(),
+            slug_counts: HashMap::new(),
             last_start_line: 0,
             next_code_group: 0,
             quote_stack: Vec::new(),
+            quote_join: 0,
+            notes: footnotes::Notes::default(),
             list_stack: Vec::new(),
             strong: 0,
             emphasis: 0,
             strikethrough: 0,
             html_code: 0,
+            centered: false,
             link_stack: Vec::new(),
             heading: None,
             in_paragraph: false,
             inline_items: Vec::new(),
             inline_range: None,
             image_capture: None,
+            has_remote_images: false,
             code_block: None,
             html_block: None,
             table: None,
@@ -343,9 +415,12 @@ impl Builder {
 
     fn finish(mut self) -> PreviewDocument {
         self.flush_inline();
+        let footnotes_start = self.append_footnotes();
         PreviewDocument {
+            footnotes_start,
             blocks: self.blocks,
             links: self.links,
+            has_remote_images: self.has_remote_images,
             anchors: self.anchors,
             truncated: false,
             source_bytes: self.source_bytes,
@@ -405,12 +480,16 @@ impl Builder {
         self.blocks.push(Block {
             lines,
             quote_depth,
+            quote_join: self.quote_join.min(quote_depth),
+            footnote_number: None,
             alert,
             list_depth,
             marker,
             continuation,
+            centered: self.centered,
             kind,
         });
+        self.quote_join = quote_depth;
         index
     }
 
@@ -431,6 +510,7 @@ impl Builder {
         }
         let link = self.current_link();
         if let Some(InlineItem::Run(last)) = self.inline_items.last_mut()
+            && last.object.is_none()
             && last.style == style
             && last.link == link
             && last.footnote_ref == footnote_ref
@@ -440,9 +520,26 @@ impl Builder {
         }
         self.inline_items.push(InlineItem::Run(InlineRun {
             text: text.to_owned(),
+            object: None,
             style,
             link,
             footnote_ref,
+        }));
+    }
+
+    fn push_math(&mut self, math: &str, display: bool, range: Range<usize>) {
+        self.extend_inline_range(&range);
+        if let Some(image) = &mut self.image_capture {
+            image.alt.push_str(math);
+            return;
+        }
+        let delim = if display { "$$" } else { "$" };
+        self.inline_items.push(InlineItem::Run(InlineRun {
+            text: format!("{delim}{math}{delim}"),
+            object: Some(InlineObject::Math { display }),
+            style: self.current_style(),
+            link: self.current_link(),
+            footnote_ref: false,
         }));
     }
 
@@ -463,23 +560,73 @@ impl Builder {
                     });
                     InlineRun {
                         text: label,
+                        object: Some(InlineObject::Image {
+                            src: img.src,
+                            width_hint: img.width_hint,
+                            height_hint: img.height_hint,
+                        }),
                         style: InlineStyle::default(),
                         link,
                         footnote_ref: false,
                     }
                 }
             };
-            if let Some(last) = runs.last_mut()
-                && last.style == run.style
-                && last.link == run.link
-                && last.footnote_ref == run.footnote_ref
+            if run.object.is_some()
+                || run.link.is_some()
+                || run.style.code
+                || !run.text.contains(['.', '@', ':'])
             {
-                last.text.push_str(&run.text);
-            } else {
                 runs.push(run);
+                continue;
+            }
+            // Work on merged text runs so punctuation split into separate parser events survives.
+            let mut finder = linkify::LinkFinder::new();
+            finder.url_must_have_scheme(false);
+            let mut start = 0;
+            for found in finder.links(&run.text) {
+                let label = found.as_str();
+                let lower = label.to_ascii_lowercase();
+                let url = if *found.kind() == linkify::LinkKind::Email {
+                    format!("mailto:{label}")
+                } else if lower.starts_with("www.") {
+                    format!("https://{label}")
+                } else if lower.starts_with("https://") || lower.starts_with("http://") {
+                    label.to_owned()
+                } else {
+                    continue;
+                };
+                let segment = |text: &str, link| InlineRun {
+                    text: text.to_owned(),
+                    link,
+                    style: run.style,
+                    object: None,
+                    footnote_ref: false,
+                };
+                if start < found.start() {
+                    runs.push(segment(&run.text[start..found.start()], None));
+                }
+                runs.push(segment(label, Some(self.intern_link(url))));
+                start = found.end();
+            }
+            if start == 0 {
+                runs.push(run);
+            } else if start < run.text.len() {
+                runs.push(InlineRun {
+                    text: run.text[start..].into(),
+                    ..run
+                });
             }
         }
         runs
+    }
+
+    fn push_image(&mut self, image: CapturedImage) {
+        self.has_remote_images |= image
+            .src
+            .trim()
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"));
+        self.inline_items.push(InlineItem::Image(image));
     }
 
     fn flush_inline(&mut self) {
@@ -488,7 +635,6 @@ impl Builder {
             return;
         }
         let range = self.inline_range.take().unwrap_or(0..0);
-        let lines = self.byte_range_to_lines(range);
         let has_image = self
             .inline_items
             .iter()
@@ -502,6 +648,7 @@ impl Builder {
             let items = std::mem::take(&mut self.inline_items);
             for item in items {
                 if let InlineItem::Image(img) = item {
+                    let lines = self.byte_range_to_lines(img.range);
                     self.emit_block(
                         BlockKind::Image {
                             src: img.src,
@@ -509,8 +656,9 @@ impl Builder {
                             title: img.title,
                             link: img.link,
                             width_hint: img.width_hint,
+                            height_hint: img.height_hint,
                         },
-                        lines.clone(),
+                        lines,
                     );
                 }
             }
@@ -518,6 +666,7 @@ impl Builder {
         }
         let runs = self.take_runs();
         if !runs.is_empty() {
+            let lines = self.byte_range_to_lines(range);
             self.emit_block(BlockKind::Paragraph(runs), lines);
         }
     }
@@ -532,13 +681,11 @@ impl Builder {
         if base.is_empty() {
             return;
         }
-        let count = if let Some((_, n)) = self.slug_counts.iter_mut().find(|(k, _)| k == &base) {
-            *n += 1;
-            *n
-        } else {
-            self.slug_counts.push((base.clone(), 0));
-            0
-        };
+        let count = *self
+            .slug_counts
+            .entry(base.clone())
+            .and_modify(|n| *n += 1)
+            .or_insert(0);
         let slug = if count == 0 {
             base
         } else {
@@ -561,10 +708,19 @@ impl Builder {
             .split('\n')
             .map(|line| line.strip_suffix('\r').unwrap_or(line))
             .collect();
-        let total_chunks = all_lines.len().div_ceil(CODE_CHUNK_LINES).max(1);
+        // A renderer needs the entire diagram, including lines after the usual code chunk boundary.
+        let chunk_size = if language.eq_ignore_ascii_case("mermaid")
+            && code.len() <= MAX_DIAGRAM_BYTES
+            && all_lines.len() <= MAX_DIAGRAM_LINES
+        {
+            MAX_DIAGRAM_LINES
+        } else {
+            CODE_CHUNK_LINES
+        };
+        let total_chunks = all_lines.len().div_ceil(chunk_size).max(1);
         for chunk_idx in 0..total_chunks {
-            let start = chunk_idx * CODE_CHUNK_LINES;
-            let end = (start + CODE_CHUNK_LINES).min(all_lines.len());
+            let start = chunk_idx * chunk_size;
+            let end = (start + chunk_size).min(all_lines.len());
             let chunk_code = all_lines[start..end].join("\n");
             let content_hash = hash_code_chunk(&language, &chunk_code);
             let line_start = (block_lines.start + start).min(block_lines.end.saturating_sub(1));
@@ -599,14 +755,14 @@ impl Builder {
         if cols == 0 {
             return;
         }
+        let has_header = !table.headers.is_empty();
         table.alignments.resize(cols, ColumnAlign::None);
         table.headers.resize_with(cols, Vec::new);
         let mut weights = vec![4usize; cols];
         for (i, cell) in table.headers.iter().enumerate() {
             weights[i] = weights[i].max(runs_display_width(cell).min(42));
         }
-        for row in &mut table.rows {
-            row.resize_with(cols, Vec::new);
+        for row in &table.rows {
             for (i, cell) in row.iter().enumerate() {
                 weights[i] = weights[i].max(runs_display_width(cell).min(42));
             }
@@ -619,7 +775,7 @@ impl Builder {
                     headers: table.headers,
                     rows: table.rows,
                     col_weights: weights,
-                    has_header: true,
+                    has_header,
                     is_last: true,
                 },
                 lines,
@@ -644,110 +800,11 @@ impl Builder {
                     },
                     rows: chunk_rows,
                     col_weights: weights.clone(),
-                    has_header: chunk_idx == 0,
+                    has_header: has_header && chunk_idx == 0,
                     is_last: chunk_idx + 1 == total_chunks,
                 },
                 c_start..c_end,
             );
-        }
-    }
-
-    fn flush_html_block(&mut self, html: String, range: Range<usize>) {
-        let stripped = strip_html_comments(&html);
-        let trimmed = stripped.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let lines = self.byte_range_to_lines(range);
-        let mut emitted = false;
-        let mut rest = trimmed;
-        while let Some(pos) = find_ascii_ci(rest, "<img") {
-            let after = &rest[pos..];
-            let Some(end) = after.find('>') else {
-                break;
-            };
-            let tag = &after[..=end];
-            if let Some(img) = parse_html_img(tag, None) {
-                self.emit_block(
-                    BlockKind::Image {
-                        src: img.src,
-                        alt: img.alt,
-                        title: img.title,
-                        link: img.link,
-                        width_hint: img.width_hint,
-                    },
-                    lines.clone(),
-                );
-                emitted = true;
-            }
-            rest = &after[end + 1..];
-        }
-        if emitted {
-            return;
-        }
-        if trimmed.eq_ignore_ascii_case("<hr>")
-            || trimmed.eq_ignore_ascii_case("<hr/>")
-            || trimmed.eq_ignore_ascii_case("<hr />")
-        {
-            self.emit_block(BlockKind::Rule, lines);
-            return;
-        }
-        let plain = strip_simple_html_tags(trimmed);
-        let plain = plain.trim();
-        if !plain.is_empty() {
-            self.emit_block(
-                BlockKind::Paragraph(vec![InlineRun {
-                    text: plain.to_owned(),
-                    style: InlineStyle::default(),
-                    link: None,
-                    footnote_ref: false,
-                }]),
-                lines,
-            );
-        }
-    }
-
-    fn handle_inline_html(&mut self, raw: &str, range: Range<usize>) {
-        let trimmed = raw.trim();
-        if trimmed.starts_with("<!--") {
-            return;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        if lower == "<br>" || lower == "<br/>" || lower == "<br />" {
-            self.extend_inline_range(&range);
-            self.push_inline_text("\n", self.current_style(), false);
-            return;
-        }
-        if lower.starts_with("<img") {
-            if let Some(img) = parse_html_img(trimmed, self.current_link()) {
-                self.extend_inline_range(&range);
-                self.inline_items.push(InlineItem::Image(img));
-            }
-            return;
-        }
-        if lower == "<b>" || lower == "<strong>" || lower == "<summary>" {
-            self.strong += 1;
-        } else if lower == "</b>" || lower == "</strong>" || lower == "</summary>" {
-            self.strong = self.strong.saturating_sub(1);
-        } else if lower == "<i>" || lower == "<em>" {
-            self.emphasis += 1;
-        } else if lower == "</i>" || lower == "</em>" {
-            self.emphasis = self.emphasis.saturating_sub(1);
-        } else if lower == "<s>" || lower == "<del>" || lower == "<strike>" {
-            self.strikethrough += 1;
-        } else if lower == "</s>" || lower == "</del>" || lower == "</strike>" {
-            self.strikethrough = self.strikethrough.saturating_sub(1);
-        } else if lower == "<code>" || lower == "<kbd>" {
-            self.html_code += 1;
-        } else if lower == "</code>" || lower == "</kbd>" {
-            self.html_code = self.html_code.saturating_sub(1);
-        } else if lower.starts_with("<a ")
-            && let Some(href) = extract_html_attr(trimmed, "href")
-        {
-            let link = self.intern_link(href);
-            self.link_stack.push(link);
-        } else if lower == "</a>" {
-            self.link_stack.pop();
         }
     }
 
@@ -826,12 +883,7 @@ impl Builder {
                 }
                 Tag::FootnoteDefinition(label) => {
                     self.flush_inline();
-                    let label_str = label.into_string();
-                    let lines = self.byte_range_to_lines(range);
-                    let block =
-                        self.emit_block(BlockKind::FootnoteHeader(label_str.clone()), lines);
-                    self.anchors
-                        .push((format!("fn:{}", label_str.to_lowercase()), block));
+                    self.start_footnote(label.to_lowercase(), range);
                 }
                 Tag::Table(alignments) => {
                     self.flush_inline();
@@ -865,8 +917,17 @@ impl Builder {
                 Tag::Emphasis => self.emphasis += 1,
                 Tag::Strong => self.strong += 1,
                 Tag::Strikethrough => self.strikethrough += 1,
-                Tag::Link { dest_url, .. } => {
-                    let link = self.intern_link(dest_url.into_string());
+                Tag::Link {
+                    dest_url,
+                    link_type,
+                    ..
+                } => {
+                    let url = if link_type == pulldown_cmark::LinkType::Email {
+                        format!("mailto:{dest_url}")
+                    } else {
+                        dest_url.into_string()
+                    };
+                    let link = self.intern_link(url);
                     self.link_stack.push(link);
                 }
                 Tag::Image {
@@ -874,11 +935,13 @@ impl Builder {
                 } => {
                     self.extend_inline_range(&range);
                     self.image_capture = Some(CapturedImage {
+                        range: range.clone(),
                         src: dest_url.into_string(),
                         alt: String::new(),
                         title: title.into_string(),
                         link: self.current_link(),
                         width_hint: None,
+                        height_hint: None,
                     });
                 }
                 _ => {}
@@ -901,6 +964,7 @@ impl Builder {
                 TagEnd::BlockQuote(_) => {
                     self.flush_inline();
                     self.quote_stack.pop();
+                    self.quote_join = self.quote_join.min(self.quote_stack.len().min(255) as u8);
                 }
                 TagEnd::CodeBlock => {
                     if let Some((language, code, c_range)) = self.code_block.take() {
@@ -929,6 +993,7 @@ impl Builder {
                 }
                 TagEnd::FootnoteDefinition => {
                     self.flush_inline();
+                    self.end_footnote();
                 }
                 TagEnd::Table => {
                     if let Some(table) = self.table.take() {
@@ -963,7 +1028,7 @@ impl Builder {
                 }
                 TagEnd::Image => {
                     if let Some(img) = self.image_capture.take() {
-                        self.inline_items.push(InlineItem::Image(img));
+                        self.push_image(img);
                     }
                 }
                 _ => {}
@@ -984,12 +1049,8 @@ impl Builder {
                 style.code = true;
                 self.push_inline_text(&code, style, false);
             }
-            Event::InlineMath(math) | Event::DisplayMath(math) => {
-                self.extend_inline_range(&range);
-                let mut style = self.current_style();
-                style.code = true;
-                self.push_inline_text(&math, style, false);
-            }
+            Event::InlineMath(tex) => self.push_math(&tex, false, range),
+            Event::DisplayMath(tex) => self.push_math(&tex, true, range),
             Event::Html(html) => {
                 if let Some((buf, _)) = &mut self.html_block {
                     buf.push_str(&html);
@@ -1002,15 +1063,7 @@ impl Builder {
             }
             Event::FootnoteReference(label) => {
                 self.extend_inline_range(&range);
-                let anchor = format!("#fn:{}", label.to_lowercase());
-                let link = self.intern_link(anchor);
-                let text = format!("[{label}]");
-                self.inline_items.push(InlineItem::Run(InlineRun {
-                    text,
-                    style: self.current_style(),
-                    link: Some(link),
-                    footnote_ref: true,
-                }));
+                self.reference_footnote(label.to_lowercase());
             }
             Event::SoftBreak => {
                 self.extend_inline_range(&range);
@@ -1063,7 +1116,15 @@ fn line_starts(source: &str) -> Vec<usize> {
 }
 
 fn runs_display_width(runs: &[InlineRun]) -> usize {
-    runs.iter().map(|run| run.text.width()).sum()
+    runs.iter()
+        .map(|run| match &run.object {
+            Some(InlineObject::Image {
+                width_hint: Some(w),
+                ..
+            }) => (*w as usize).div_ceil(8).max(run.text.width()),
+            _ => run.text.width(),
+        })
+        .sum()
 }
 
 /// FNV-1a 64-bit hash used to reuse syntax highlighting across unchanged code chunks.
@@ -1093,99 +1154,4 @@ pub fn slugify(text: &str) -> String {
         }
     }
     out
-}
-
-fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || n.len() > h.len() {
-        return None;
-    }
-    h.windows(n.len())
-        .position(|window| window.eq_ignore_ascii_case(n))
-}
-
-fn strip_html_comments(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(start) = rest.find("<!--") {
-        out.push_str(&rest[..start]);
-        if let Some(end) = rest[start + 4..].find("-->") {
-            rest = &rest[start + 4 + end + 3..];
-        } else {
-            return out;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn strip_simple_html_tags(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut in_tag = false;
-    for ch in input.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' if in_tag => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
-        }
-    }
-    out
-}
-
-fn extract_html_attr(tag: &str, name: &str) -> Option<String> {
-    let bytes = tag.as_bytes();
-    let needle = name.as_bytes();
-    let mut i = 0;
-    while i + needle.len() < bytes.len() {
-        let boundary = i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'<';
-        if boundary && bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) {
-            let mut j = i + needle.len();
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if bytes.get(j) == Some(&b'=') {
-                j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j >= bytes.len() {
-                    return None;
-                }
-                let quote = bytes[j];
-                if quote == b'"' || quote == b'\'' {
-                    let start = j + 1;
-                    let end = tag[start..].find(quote as char)?;
-                    return Some(tag[start..start + end].to_owned());
-                }
-                let start = j;
-                let end = tag[start..]
-                    .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
-                    .unwrap_or(tag.len() - start);
-                return Some(tag[start..start + end].to_owned());
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn parse_html_img(tag: &str, link: Option<u32>) -> Option<CapturedImage> {
-    let src = extract_html_attr(tag, "src")?;
-    if src.trim().is_empty() {
-        return None;
-    }
-    let alt = extract_html_attr(tag, "alt").unwrap_or_default();
-    let title = extract_html_attr(tag, "title").unwrap_or_default();
-    let width_hint = extract_html_attr(tag, "width")
-        .and_then(|w| w.trim().trim_end_matches("px").parse::<u32>().ok())
-        .filter(|&w| w > 0);
-    Some(CapturedImage {
-        src,
-        alt,
-        title,
-        link,
-        width_hint,
-    })
 }

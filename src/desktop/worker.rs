@@ -1,4 +1,5 @@
-use cpui::{Bitmap, Waker};
+use super::preview_image::{PreviewImage, RenderedImage};
+use cpui::Waker;
 use joytext::{
     directory::{self, DirectoryError, Hit, Results},
     document::Snapshot,
@@ -8,17 +9,15 @@ use joytext::{
 };
 use ropey::Rope;
 use std::{
-    fs, io,
+    io,
     ops::Range,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
 };
-
-const MAX_IMAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum SearchOp {
@@ -57,7 +56,9 @@ pub enum Job {
     Preview(Box<PreviewTask>),
     LoadImage {
         id: u64,
-        path: PathBuf,
+        source: PreviewImage,
+        width: u32,
+        session: Weak<()>,
     },
 }
 
@@ -114,8 +115,9 @@ pub enum Completion {
     },
     ImageLoaded {
         id: u64,
-        path: PathBuf,
-        bitmap: Option<Bitmap>,
+        source: PreviewImage,
+        session: Weak<()>,
+        bitmap: Option<RenderedImage>,
     },
 }
 /// Where jobs go: a thread of their own, or the caller's when the system refuses a new one, so
@@ -134,26 +136,46 @@ pub struct Worker {
 }
 impl Worker {
     pub fn start(waker: Waker) -> Self {
+        Self::pool(waker, 1)
+    }
+
+    /// Workers share a FIFO. A busy connection does not hold up another thread.
+    pub fn pool(waker: Waker, count: usize) -> Self {
         let (send, jobs) = mpsc::channel();
+        let jobs = Arc::new(std::sync::Mutex::new(jobs));
         let (done, results) = mpsc::channel();
-        let running = std::thread::Builder::new()
-            .name("joytext-io".into())
-            .spawn({
-                let waker = waker.clone();
-                let done = done.clone();
-                move || {
-                    for job in jobs {
-                        // A dropped receiver ends the app's interest in the results.
-                        if perform(job).is_some_and(|outcome| done.send(outcome).is_err()) {
-                            break;
+        let mut running = false;
+        for _ in 0..count {
+            let waker = waker.clone();
+            let done = done.clone();
+            let jobs = Arc::clone(&jobs);
+            let thread = std::thread::Builder::new()
+                .name("joytext-io".into())
+                .spawn(move || {
+                    loop {
+                        // Release the queue lock before parsing, decoding or doing I/O.
+                        let next = jobs.lock().unwrap().recv();
+                        let Ok(job) = next else { break };
+                        if let Some(outcome) = perform(job) {
+                            if done.send(outcome).is_err() {
+                                break;
+                            }
+                            waker.wake();
                         }
-                        waker.wake();
                     }
-                }
-            });
+                });
+            if thread.is_err() {
+                break;
+            }
+            running = true;
+        }
         Self {
             results,
-            jobs: running.map_or(Jobs::Inline { done, waker }, |_| Jobs::Thread(send)),
+            jobs: if running {
+                Jobs::Thread(send)
+            } else {
+                Jobs::Inline { done, waker }
+            },
         }
     }
 
@@ -162,8 +184,22 @@ impl Worker {
         match &self.jobs {
             Jobs::Thread(send) => send.send(job).is_ok(),
             Jobs::Inline { done, waker } => {
-                // Nothing answers while the caller waits, so the outcome is final.
-                if let Some(outcome) = perform(job) {
+                // Thread exhaustion must never turn previewing into blocking network I/O.
+                let outcome = match job {
+                    Job::LoadImage {
+                        id,
+                        session,
+                        source: source @ PreviewImage::Remote(_),
+                        ..
+                    } => Some(Completion::ImageLoaded {
+                        id,
+                        session,
+                        source,
+                        bitmap: None,
+                    }),
+                    job => perform(job),
+                };
+                if let Some(outcome) = outcome {
                     let _ = done.send(outcome);
                 }
                 waker.wake();
@@ -279,19 +315,17 @@ fn perform(job: Job) -> Option<Completion> {
                 document: Arc::new(document),
             }
         }
-        Job::LoadImage { id, path } => Completion::ImageLoaded {
+        Job::LoadImage { session, .. } if session.strong_count() == 0 => return None,
+        Job::LoadImage {
             id,
-            bitmap: load_png(&path),
-            path,
+            source,
+            session,
+            width,
+        } => Completion::ImageLoaded {
+            session,
+            id,
+            bitmap: source.render(width),
+            source,
         },
     })
-}
-
-fn load_png(path: &Path) -> Option<Bitmap> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_IMAGE_FILE_BYTES {
-        return None;
-    }
-    let bytes = fs::read(path).ok()?;
-    Bitmap::from_png(&bytes).ok()
 }

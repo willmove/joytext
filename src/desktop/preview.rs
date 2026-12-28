@@ -1,5 +1,6 @@
 use super::{
     i18n::{InterfaceLanguage, Message as M},
+    preview_image::{DIAGRAM_SCALE, MATH_EM, MAX_MATH_BYTES, PreviewImage, RenderedImage},
     settings::Settings,
     view::token_color,
     worker::{Job, PreviewTask},
@@ -11,7 +12,8 @@ use cpui::{
 use joytext::{
     document::Document,
     markdown::{
-        self, AlertKind, Block, BlockKind, ColumnAlign, InlineRun, ListMarker, PreviewDocument,
+        self, AlertKind, Block, BlockKind, ColumnAlign, InlineObject, InlineRun, ListMarker,
+        PreviewDocument,
     },
     syntax::{self, Token},
 };
@@ -20,18 +22,24 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
-/// Documents smaller than this parse synchronously (< 0.2 ms) for zero-latency live preview.
+mod preload;
+
+/// Keep small updates in the same frame. Larger files get a bounded first page.
 pub(super) const SYNC_PARSE_LIMIT_BYTES: usize = 32 * 1024;
-const LARGE_DOC_DEBOUNCE: Duration = Duration::from_millis(120);
+const FIRST_PAGE_BYTES: usize = 8 * 1024;
+const MIN_PARSE_INTERVAL: Duration = Duration::from_millis(24);
 const MAX_CODE_CACHE_ENTRIES: usize = 64;
-const MAX_IMAGE_CACHE_ENTRIES: usize = 24;
+const MAX_IMAGE_CACHE_ENTRIES: usize = 64;
 const FULL_PREVIEW_MAX_WIDTH: f32 = 860.0;
+const FULL_PADDING: f32 = 28.0;
+const SPLIT_PADDING: f32 = 20.0;
+const SCROLLBAR_GUTTER: f32 = 14.0;
 
 /// Single monomorphization point for CPUI container closures to avoid code bloat.
 #[inline(never)]
@@ -48,9 +56,18 @@ fn empty_box(container: Container<'_, '_>) {
     group(container, &mut |_| {});
 }
 
+fn show_bitmap(ui: &mut Ui<'_>, bmp: &Bitmap, width: f32, alt: &str) -> Response {
+    let (w, h) = bmp.size();
+    let height = width * h as f32 / w as f32;
+    ui.image(bmp)
+        .size(width.round().max(1.0), height.round().max(1.0))
+        .alt(alt)
+        .response()
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn rich_runs<'d>(
+fn text_runs<'d>(
     ui: &mut Ui<'_>,
     runs: &'d [InlineRun],
     links: &'d [String],
@@ -59,18 +76,20 @@ fn rich_runs<'d>(
     lh: f32,
     color: Color,
     align: Align,
+    fill: bool,
 ) -> Option<String> {
-    ui.rich_text::<&str>(|t| {
-        emit_runs(t, runs, links, default_bold, color);
-    })
-    .text_size(size)
-    .line_height(lh)
-    .text_color(color)
-    .text_align(align)
-    .w_fill()
-    .selectable()
-    .clicked_key()
-    .map(str::to_owned)
+    let text = ui
+        .rich_text::<&str>(|t| {
+            emit_runs(t, runs, links, default_bold, color);
+        })
+        .text_size(size)
+        .line_height(lh)
+        .text_color(color)
+        .text_align(align);
+    (if fill { text.w_fill() } else { text })
+        .selectable()
+        .clicked_key()
+        .map(str::to_owned)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -83,7 +102,7 @@ pub(super) enum PreviewMode {
 
 enum ImageEntry {
     Loading,
-    Ready(Bitmap),
+    Ready(RenderedImage),
     Failed,
 }
 
@@ -94,14 +113,25 @@ pub(super) struct PreviewState {
     pub(super) doc: Arc<PreviewDocument>,
     pub(super) initialized: bool,
     pub(super) debounce_until: Option<Instant>,
+    last_parse: Option<Instant>,
+    preload: preload::Preload,
     pub(super) pending_revision: Option<u64>,
     pub(super) generation: Arc<AtomicU64>,
     last_editor_line: usize,
     last_preview_row: usize,
+    last_mode: PreviewMode,
+    content_width: f32,
+    pixel_width: u32,
+    resize_until: Option<Instant>,
+    upgrading: Option<PreviewImage>,
     suppress_reverse_sync: u8,
     pub(super) pending_jump: Option<usize>,
     code_cache: Vec<(u64, HighlightedLines)>,
-    images: Vec<(PathBuf, ImageEntry)>,
+    images: Vec<(PreviewImage, ImageEntry)>,
+    image_session: Arc<()>,
+    expanded_diagram: Option<u64>,
+    // The cache is ordered by use. Entries touched this frame stay at the end.
+    cold_images: usize,
 }
 
 impl Default for PreviewState {
@@ -111,14 +141,24 @@ impl Default for PreviewState {
             doc: Arc::new(PreviewDocument::default()),
             initialized: false,
             debounce_until: None,
+            last_parse: None,
+            preload: preload::Preload::default(),
             pending_revision: None,
             generation: Arc::default(),
             last_editor_line: usize::MAX,
             last_preview_row: 0,
+            last_mode: PreviewMode::Source,
+            content_width: f32::INFINITY,
+            pixel_width: 0,
+            resize_until: None,
+            upgrading: None,
             suppress_reverse_sync: 2,
             pending_jump: None,
             code_cache: Vec::new(),
             images: Vec::new(),
+            image_session: Arc::new(()),
+            expanded_diagram: None,
+            cold_images: 0,
         }
     }
 }
@@ -133,12 +173,33 @@ pub(super) enum PreviewAction {
 
 #[derive(Default)]
 pub(super) struct PreviewEvents {
+    pub(super) image_width: u32,
     pub(super) action: Option<PreviewAction>,
-    pub(super) load_images: Vec<PathBuf>,
+    pub(super) load_images: Vec<(PreviewImage, Weak<()>)>,
+    repaint_after: Option<Duration>,
     pub(super) scroll_editor_to: Option<usize>,
 }
 
 impl PreviewState {
+    /// Reuse only completed, immutable results when the same tab reopens.
+    /// Pending jobs carry a weak session token and will be skipped by workers.
+    pub(super) fn suspend(&mut self) {
+        self.cancel();
+        self.image_session = Arc::new(());
+        self.upgrading = None;
+        self.images.retain(|(key, entry)| {
+            !matches!(key, PreviewImage::Local(_)) && matches!(entry, ImageEntry::Ready(_))
+        });
+        self.cold_images = self.images.len();
+        self.preload = preload::Preload::default();
+        self.last_mode = PreviewMode::Source;
+        self.last_editor_line = usize::MAX;
+        self.last_preview_row = 0;
+        self.pending_jump = None;
+        self.last_parse = None;
+        self.suppress_reverse_sync = 2;
+    }
+
     pub(super) fn cancel(&mut self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.pending_revision = None;
@@ -147,36 +208,197 @@ impl PreviewState {
 
     pub(super) fn apply_parsed(
         &mut self,
+        current: u64,
         revision: u64,
         serial: u64,
         document: Arc<PreviewDocument>,
     ) -> bool {
-        if serial != self.generation.load(Ordering::Relaxed) {
+        if serial != self.generation.load(Ordering::Relaxed)
+            || self.pending_revision != Some(revision)
+        {
+            return false;
+        }
+        self.pending_revision = None;
+        if revision != current {
             return false;
         }
         self.revision = revision;
         self.doc = document;
+        self.preload = preload::Preload::default();
         self.initialized = true;
-        if self.pending_revision == Some(revision) {
-            self.pending_revision = None;
-        }
         self.suppress_reverse_sync = self.suppress_reverse_sync.max(1);
         true
     }
 
-    pub(super) fn apply_image(&mut self, path: PathBuf, bitmap: Option<Bitmap>) {
-        let entry = match bitmap {
-            Some(bmp) => ImageEntry::Ready(bmp),
-            None => ImageEntry::Failed,
-        };
-        if let Some((_, existing)) = self.images.iter_mut().find(|(p, _)| p == &path) {
-            *existing = entry;
+    pub(super) fn apply_image(&mut self, source: PreviewImage, bitmap: Option<RenderedImage>) {
+        let upgrading = self.upgrading.as_ref() == Some(&source);
+        if upgrading {
+            self.upgrading = None;
+        }
+        if !self.images.iter().any(|(key, _)| *key == source) {
             return;
         }
-        if self.images.len() >= MAX_IMAGE_CACHE_ENTRIES {
-            self.images.remove(0);
+        const MAX_PIXELS: u64 = 16 * 1024 * 1024; // 64 MiB in RGBA
+        let bitmap = bitmap.filter(|bmp| {
+            let mut total = bmp.pixels();
+            for (key, entry) in &self.images {
+                if *key != source
+                    && let ImageEntry::Ready(image) = entry
+                {
+                    total += image.pixels();
+                }
+            }
+            while total > MAX_PIXELS {
+                let Some(i) = self.images[..self.cold_images]
+                    .iter()
+                    .position(|(key, entry)| {
+                        *key != source
+                            && self.upgrading.as_ref() != Some(key)
+                            && matches!(entry, ImageEntry::Ready(_))
+                    })
+                else {
+                    return false;
+                };
+                if let (_, ImageEntry::Ready(removed)) = self.images.remove(i) {
+                    total -= removed.pixels();
+                }
+                self.cold_images -= 1;
+            }
+            true
+        });
+        if (!upgrading || bitmap.is_some())
+            && let Some((_, entry)) = self.images.iter_mut().find(|(key, _)| *key == source)
+        {
+            *entry = bitmap.map_or(ImageEntry::Failed, ImageEntry::Ready);
         }
-        self.images.push((path, entry));
+    }
+
+    fn bitmap(
+        &mut self,
+        source: PreviewImage,
+        events: &mut PreviewEvents,
+    ) -> Option<(Bitmap, (u32, u32))> {
+        let remote = matches!(source, PreviewImage::Remote(_));
+        if let Some(index) = self.images.iter().position(|(key, _)| *key == source) {
+            if index < self.cold_images {
+                self.cold_images -= 1;
+            }
+            let mut entry = self.images.remove(index);
+            let result = match &mut entry.1 {
+                ImageEntry::Ready(image) => {
+                    let original = if let RenderedImage::Fitted {
+                        natural, requested, ..
+                    } = image
+                    {
+                        if self.pixel_width > *requested + 16
+                            && self.upgrading.is_none()
+                            && self.resize_until.is_none()
+                        {
+                            // Upgrade one visible image at a time, keeping the old frame during I/O.
+                            *requested = self.pixel_width;
+                            self.upgrading = Some(source.clone());
+                            events
+                                .load_images
+                                .push((source, Arc::downgrade(&self.image_session)));
+                        }
+                        Some(*natural)
+                    } else {
+                        None
+                    };
+                    let (bitmap, next) = image.frame(Instant::now());
+                    if let Some(delay) = next {
+                        events.repaint_after =
+                            Some(events.repaint_after.map_or(delay, |d| d.min(delay)));
+                    }
+                    Some((bitmap.clone(), original.unwrap_or_else(|| bitmap.size())))
+                }
+                _ => None,
+            };
+            self.images.push(entry);
+            return result;
+        }
+        // Limit work in flight even for a single table with thousands of inline objects.
+        if self
+            .images
+            .iter()
+            .filter(|(key, v)| {
+                matches!(v, ImageEntry::Loading) && matches!(key, PreviewImage::Remote(_)) == remote
+            })
+            .count()
+            >= if remote { 6 } else { 12 }
+        {
+            return None;
+        }
+        self.queue_image(source, events);
+        None
+    }
+
+    /// Both visible and look-ahead requests may evict a cold entry, but never
+    /// one used on screen this frame or one still owned by a worker.
+    fn queue_image(&mut self, source: PreviewImage, events: &mut PreviewEvents) -> bool {
+        if self.images.len() >= MAX_IMAGE_CACHE_ENTRIES {
+            let Some(oldest) = self.images[..self.cold_images].iter().position(|(key, v)| {
+                self.upgrading.as_ref() != Some(key) && !matches!(v, ImageEntry::Loading)
+            }) else {
+                return false;
+            };
+            self.images.remove(oldest);
+            self.cold_images -= 1;
+        }
+        self.images.push((source.clone(), ImageEntry::Loading));
+        events
+            .load_images
+            .push((source, Arc::downgrade(&self.image_session)));
+        true
+    }
+
+    fn layout_width(&mut self, ui: &mut Ui<'_>, mode: PreviewMode, pane_width: f32) -> u32 {
+        // Before the first layout available_width() falls back to the whole
+        // window, which makes cold split previews decode oversized images.
+        let viewport = pane_width - SCROLLBAR_GUTTER;
+        self.content_width = if mode == PreviewMode::Full {
+            viewport.min(FULL_PREVIEW_MAX_WIDTH) - 2.0 * FULL_PADDING
+        } else {
+            viewport - 2.0 * SPLIT_PADDING
+        }
+        .max(1.0);
+        let width = (self.content_width * ui.scale_factor())
+            .round()
+            .clamp(128.0, 2048.0) as u32;
+        if self.pixel_width != width {
+            if self.pixel_width != 0 {
+                self.resize_until = Some(Instant::now() + Duration::from_millis(90));
+            }
+            self.pixel_width = width;
+        }
+        if let Some(until) = self.resize_until {
+            let delay = until.saturating_duration_since(Instant::now());
+            if delay.is_zero() {
+                self.resize_until = None;
+            } else {
+                ui.request_repaint_after(delay);
+            }
+        }
+        width
+    }
+
+    /// Start work from the command frame, while the source view is still being
+    /// painted. The first preview frame can already use completed bitmaps.
+    pub(super) fn prime_images(
+        &mut self,
+        ui: &mut Ui<'_>,
+        mode: PreviewMode,
+        pane_width: f32,
+        base: Option<&Path>,
+        line: usize,
+    ) -> PreviewEvents {
+        let mut events = PreviewEvents::default();
+        if self.initialized {
+            self.last_preview_row = self.doc.block_for_line(line);
+            events.image_width = self.layout_width(ui, mode, pane_width);
+            self.preload_first_screen(base, ui.theme().is_dark(), &mut events);
+        }
+        events
     }
 
     /// Synchronizes parsed Markdown state with `doc`, returning an optional background `Job` for large documents.
@@ -188,6 +410,9 @@ impl PreviewState {
     ) -> Option<Job> {
         let rev = doc.revision();
         if self.initialized && self.revision == rev {
+            if self.pending_revision.is_some() {
+                self.cancel();
+            }
             self.debounce_until = None;
             return None;
         }
@@ -196,6 +421,7 @@ impl PreviewState {
             let parsed = markdown::parse_rope(doc.text(), || false)
                 .expect("synchronous preview parse cannot cancel");
             self.doc = Arc::new(parsed);
+            self.preload = preload::Preload::default();
             self.revision = rev;
             self.initialized = true;
             self.suppress_reverse_sync = self.suppress_reverse_sync.max(1);
@@ -205,20 +431,26 @@ impl PreviewState {
             return None;
         }
         let now = Instant::now();
-        if self.initialized {
-            match self.debounce_until {
-                None => {
-                    self.debounce_until = Some(now + LARGE_DOC_DEBOUNCE);
-                    ui.request_repaint_after(LARGE_DOC_DEBOUNCE);
-                    return None;
-                }
-                Some(deadline) if now < deadline => {
-                    ui.request_repaint_after(deadline - now);
-                    return None;
-                }
-                Some(_) => {
-                    self.debounce_until = None;
-                }
+        if self.pending_revision.is_some() {
+            self.cancel();
+        }
+        // Start immediately after idle. Coalesce bursts without adding a fixed
+        // delay to every keystroke or accepting an older revision.
+        if let Some(start) = self.last_parse
+            && let deadline = start + MIN_PARSE_INTERVAL
+            && now < deadline
+        {
+            self.debounce_until = Some(deadline);
+            ui.request_repaint_after(deadline - now);
+            return None;
+        }
+        self.debounce_until = None;
+        self.last_parse = Some(now);
+        if !self.initialized && self.doc.blocks.is_empty() {
+            let rope = doc.text();
+            let end = rope.line_to_byte(rope.byte_to_line(FIRST_PAGE_BYTES));
+            if end > 0 {
+                self.doc = Arc::new(markdown::parse(&rope.byte_slice(..end).to_string()));
             }
         }
         let serial = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
@@ -255,6 +487,7 @@ impl PreviewState {
         &mut self,
         ui: &mut Ui<'_>,
         mode: PreviewMode,
+        pane_width: f32,
         prefs: &Settings,
         locale: InterfaceLanguage,
         base_dir: Option<&Path>,
@@ -262,6 +495,7 @@ impl PreviewState {
         doc_changed: bool,
     ) -> PreviewEvents {
         let mut events = PreviewEvents::default();
+        self.cold_images = self.images.len();
         let t = |key| locale.text(key);
         let theme = ui.theme();
         let base_size = f32::from(prefs.font_size).clamp(10.0, 36.0);
@@ -282,11 +516,32 @@ impl PreviewState {
                     ui.icon(IconName::FileMarkdown)
                         .size(15)
                         .text_color(theme.accent);
-                    ui.text(t(M::MarkdownPreview)).text_sm().font_medium();
+                    if ui.available_width() >= 310.0 {
+                        ui.text(t(M::MarkdownPreview)).text_sm().font_medium();
+                    }
                     if updating {
                         ui.text(t(M::PreviewUpdating)).text_sm().muted();
                     }
                     ui.spacer();
+                    if self.images.iter().any(|(key, entry)| {
+                        matches!(key, PreviewImage::Remote(_) | PreviewImage::Local(_))
+                            && matches!(entry, ImageEntry::Failed)
+                    }) && ui
+                        .button(t(M::RetryImages))
+                        .icon(IconName::FileImage)
+                        .small()
+                        .ghost()
+                        .icon_only()
+                        .tooltip(t(M::RetryImages))
+                        .clicked()
+                    {
+                        self.images.retain(|(key, entry)| {
+                            !matches!(key, PreviewImage::Remote(_) | PreviewImage::Local(_))
+                                || !matches!(entry, ImageEntry::Failed)
+                        });
+                        self.cold_images = self.images.len();
+                        self.preload = preload::Preload::default();
+                    }
                     if mode == PreviewMode::Split {
                         let sync_btn = ui
                             .button(t(M::SyncScroll))
@@ -368,6 +623,23 @@ impl PreviewState {
             }
 
             let center_full = mode == PreviewMode::Full;
+            events.image_width = self.layout_width(ui, mode, pane_width);
+            // set_top_row takes effect on the following layout pass. Give the
+            // destination a head start instead of decoding the list's old rows.
+            let target = self.pending_jump.or_else(|| {
+                (prefs.preview_sync_scroll
+                    && editor_top_line != self.last_editor_line
+                    && (mode == PreviewMode::Split || self.last_mode == PreviewMode::Source))
+                    .then(|| doc.block_for_line(editor_top_line))
+            });
+            if self.initialized
+                && !updating
+                && let Some(top) = target
+                && top.abs_diff(self.last_preview_row) >= 10
+            {
+                self.last_preview_row = top;
+                self.preload_assets(base_dir, theme.is_dark(), &mut events);
+            }
             let list = ui
                 .list(doc.blocks.len())
                 .estimated_row_height((body_lh * 1.8).round())
@@ -382,6 +654,41 @@ impl PreviewState {
                     } else {
                         block_bottom_gap(block, doc.blocks.get(index + 1))
                     };
+                    let in_note = doc.footnotes_start.is_some_and(|start| index > start);
+                    let mut render = |ui: &mut Ui<'_>| {
+                        let mut body = |ui: &mut Ui<'_>| {
+                            self.render_block(
+                                ui,
+                                &doc,
+                                block,
+                                base_size,
+                                body_lh,
+                                &theme,
+                                locale,
+                                base_dir,
+                                &mut events,
+                            );
+                        };
+                        if in_note {
+                            let indent = 1.75 * base_size;
+                            group(ui.row().w_fill().items_start(), &mut |ui| {
+                                if let Some(number) = block.footnote_number {
+                                    ui.text(format_args!("{number}."))
+                                        .text_size(base_size)
+                                        .line_height(body_lh)
+                                        .text_align(Align::End)
+                                        .muted()
+                                        .w(indent)
+                                        .mr(6);
+                                } else {
+                                    empty_box(ui.column().w(indent + 6.0));
+                                }
+                                group(ui.column().w_fill(), &mut body);
+                            });
+                        } else {
+                            body(ui);
+                        }
+                    };
                     if center_full {
                         group(
                             ui.row()
@@ -391,44 +698,42 @@ impl PreviewState {
                                 .pb(pad_bottom),
                             &mut |ui| {
                                 group(
-                                    ui.column().w_fill().max_w(FULL_PREVIEW_MAX_WIDTH).px(28),
-                                    &mut |ui| {
-                                        self.render_block(
-                                            ui,
-                                            &doc,
-                                            block,
-                                            base_size,
-                                            body_lh,
-                                            &theme,
-                                            locale,
-                                            base_dir,
-                                            &mut events,
-                                        );
-                                    },
+                                    ui.column()
+                                        .w_fill()
+                                        .max_w(FULL_PREVIEW_MAX_WIDTH)
+                                        .px(FULL_PADDING),
+                                    &mut render,
                                 );
                             },
                         );
                     } else {
                         group(
-                            ui.column().w_fill().px(20).pt(pad_top).pb(pad_bottom),
-                            &mut |ui| {
-                                self.render_block(
-                                    ui,
-                                    &doc,
-                                    block,
-                                    base_size,
-                                    body_lh,
-                                    &theme,
-                                    locale,
-                                    base_dir,
-                                    &mut events,
-                                );
-                            },
+                            ui.column()
+                                .w_fill()
+                                .px(SPLIT_PADDING)
+                                .pt(pad_top)
+                                .pb(pad_bottom),
+                            &mut render,
                         );
                     }
                 });
 
-            // Handle explicit anchor jump first.
+            // The first page is provisional. Let the full document map the real
+            // editor line (which may be thousands of lines beyond that page).
+            if !self.initialized {
+                return;
+            }
+            // Split and full preview have independent virtual lists. Restore the
+            // same block after a mode change, even when image widths change.
+            if mode != self.last_mode {
+                if self.last_mode != PreviewMode::Source {
+                    self.pending_jump.get_or_insert(self.last_preview_row);
+                } else if mode == PreviewMode::Full && prefs.preview_sync_scroll {
+                    self.pending_jump
+                        .get_or_insert_with(|| doc.block_for_line(editor_top_line));
+                }
+                self.last_mode = mode;
+            }
             if let Some(target) = self.pending_jump.take() {
                 let clamped = target.min(doc.blocks.len().saturating_sub(1));
                 ui.set_top_row(&list, clamped, 0.0);
@@ -462,9 +767,16 @@ impl PreviewState {
                 }
             } else {
                 self.last_editor_line = editor_top_line;
+                self.last_preview_row = ui.top_row(&list).0;
             }
         });
 
+        if self.initialized && !updating {
+            self.preload_assets(base_dir, theme.is_dark(), &mut events);
+        }
+        if let Some(delay) = events.repaint_after {
+            ui.request_repaint_after(delay);
+        }
         events
     }
 
@@ -484,22 +796,43 @@ impl PreviewState {
         let list_indent = f32::from(block.list_depth.saturating_sub(1)) * 20.0
             + if block.continuation { 20.0 } else { 0.0 };
         if block.quote_depth > 0 {
-            let bar_color = block
-                .alert
-                .map_or(theme.border_strong, |alert| alert_color(theme, alert));
+            let depth = block.quote_depth.min(12);
+            let gutter = (base_size * 1.35)
+                .round()
+                .min((self.content_width * 0.7 / f32::from(depth)).max(6.0));
+            let bar = (base_size * 0.25).round().clamp(3.0, 5.0);
+            let gap = if block.quote_join == 0 {
+                0.0
+            } else if block.quote_join < depth {
+                base_size
+            } else if block.list_depth > 0 {
+                5.0
+            } else {
+                8.0
+            };
+            let grey = theme
+                .foreground
+                .alpha(if theme.is_dark() { 0.32 } else { 0.15 });
+            let bar_color = block.alert.map_or(grey, |alert| alert_color(theme, alert));
             let quote_bg = block.alert.map(|alert| {
                 alert_color(theme, alert).alpha(if theme.is_dark() { 0.10 } else { 0.06 })
             });
             group(ui.row().w_fill().items_stretch(), &mut |ui| {
-                for level in 0..block.quote_depth {
-                    let color = if level + 1 == block.quote_depth {
-                        bar_color
-                    } else {
-                        theme.border_strong
-                    };
-                    empty_box(ui.column().w(3).h_fill().mr(10).bg(color));
+                for level in 0..depth {
+                    let color = if level + 1 == depth { bar_color } else { grey };
+                    // Only the newly opened bars start below the paragraph gap.
+                    // Ancestors stretch all the way to the preceding virtual row.
+                    let top = if level < block.quote_join { 0.0 } else { gap };
+                    empty_box(
+                        ui.column()
+                            .w(bar)
+                            .h_fill()
+                            .mt(top)
+                            .mr(gutter - bar)
+                            .bg(color),
+                    );
                 }
-                let mut content = ui.column().w_fill().py(2);
+                let mut content = ui.column().w_fill().pt(gap);
                 if let Some(bg) = quote_bg {
                     content = content.px(10).py(4).bg(bg);
                 }
@@ -581,31 +914,14 @@ impl PreviewState {
                 }
                 group(ui.column().w_fill(), &mut |ui| {
                     self.render_kind(
-                        ui,
-                        doc,
-                        &block.kind,
-                        base_size,
-                        body_lh,
-                        theme,
-                        locale,
-                        base_dir,
-                        in_quote,
+                        ui, doc, block, base_size, body_lh, theme, locale, base_dir, in_quote,
                         events,
                     );
                 });
             });
         } else {
             self.render_kind(
-                ui,
-                doc,
-                &block.kind,
-                base_size,
-                body_lh,
-                theme,
-                locale,
-                base_dir,
-                in_quote,
-                events,
+                ui, doc, block, base_size, body_lh, theme, locale, base_dir, in_quote, events,
             );
         }
     }
@@ -615,7 +931,7 @@ impl PreviewState {
         &mut self,
         ui: &mut Ui<'_>,
         doc: &PreviewDocument,
-        kind: &BlockKind,
+        block: &Block,
         base_size: f32,
         body_lh: f32,
         theme: &Theme,
@@ -624,7 +940,7 @@ impl PreviewState {
         in_quote: bool,
         events: &mut PreviewEvents,
     ) {
-        match kind {
+        match &block.kind {
             BlockKind::Heading { level, runs } => {
                 let scale = match level {
                     1 => 1.75,
@@ -647,9 +963,18 @@ impl PreviewState {
                     _ => 3.0,
                 };
                 group(ui.column().w_fill().pt(top_pad).gap(5), &mut |ui| {
-                    if let Some(url) =
-                        rich_runs(ui, runs, &doc.links, true, size, lh, color, Align::Start)
-                    {
+                    if let Some(url) = self.rich_runs(
+                        ui,
+                        runs,
+                        &doc.links,
+                        true,
+                        size,
+                        lh,
+                        color,
+                        Align::Start,
+                        base_dir,
+                        events,
+                    ) {
                         events.action = Some(PreviewAction::OpenLink(url));
                     }
                     if *level <= 2 {
@@ -662,11 +987,11 @@ impl PreviewState {
                     return;
                 }
                 let color = if in_quote {
-                    theme.foreground.mix(theme.muted_foreground, 0.28)
+                    theme.foreground.mix(theme.muted_foreground, 0.84)
                 } else {
                     theme.foreground
                 };
-                if let Some(url) = rich_runs(
+                if let Some(url) = self.rich_runs(
                     ui,
                     runs,
                     &doc.links,
@@ -674,7 +999,13 @@ impl PreviewState {
                     base_size,
                     body_lh,
                     color,
-                    Align::Start,
+                    if block.centered {
+                        Align::Center
+                    } else {
+                        Align::Start
+                    },
+                    base_dir,
+                    events,
                 ) {
                     events.action = Some(PreviewAction::OpenLink(url));
                 }
@@ -710,7 +1041,22 @@ impl PreviewState {
                     .surface
                     .mix(theme.accent, if theme.is_dark() { 0.06 } else { 0.04 });
                 let header_bg = theme.muted.mix(theme.border, 0.25);
-                let highlighted = self.highlight_chunk(language, code, *content_hash);
+                let diagram = if *is_first
+                    && *is_last
+                    && language.eq_ignore_ascii_case("mermaid")
+                    && code.len() <= markdown::MAX_DIAGRAM_BYTES
+                {
+                    self.bitmap(
+                        PreviewImage::Diagram {
+                            code: code.clone(),
+                            dark: theme.is_dark(),
+                        },
+                        events,
+                    )
+                    .map(|(bitmap, _)| bitmap)
+                } else {
+                    None
+                };
                 let r = theme.radius;
                 let mut card = ui.column().w_fill().bg(code_bg).border(1, theme.border);
                 card = match (*is_first, *is_last) {
@@ -720,6 +1066,10 @@ impl PreviewState {
                     (false, false) => card.rounded(0),
                 };
                 group(card, &mut |ui| {
+                    let fitted = (ui.available_width().min(self.content_width) - 16.0).max(1.0);
+                    let natural = diagram
+                        .as_ref()
+                        .map_or(0.0, |bmp| bmp.size().0 as f32 / DIAGRAM_SCALE);
                     if *is_first {
                         group(
                             ui.row().w_fill().px(12).py(4).bg(header_bg).items_center(),
@@ -731,6 +1081,26 @@ impl PreviewState {
                                 };
                                 ui.text(label).text_sm().mono().muted();
                                 ui.spacer();
+                                if natural > fitted {
+                                    let expanded = self.expanded_diagram == Some(*content_hash);
+                                    let (label, icon) = if expanded {
+                                        (M::DiagramFit, IconName::ZoomOut)
+                                    } else {
+                                        (M::DiagramActualSize, IconName::ZoomIn)
+                                    };
+                                    if ui
+                                        .button(locale.text(label))
+                                        .icon(icon)
+                                        .icon_only()
+                                        .small()
+                                        .ghost()
+                                        .tooltip(locale.text(label))
+                                        .clicked()
+                                    {
+                                        self.expanded_diagram =
+                                            (!expanded).then_some(*content_hash);
+                                    }
+                                }
                                 if ui
                                     .button(locale.text(M::CopyCode))
                                     .icon(IconName::Copy)
@@ -748,6 +1118,22 @@ impl PreviewState {
                         );
                         ui.separator();
                     }
+                    if let Some(bmp) = &diagram {
+                        if natural > fitted && self.expanded_diagram == Some(*content_hash) {
+                            group(
+                                ui.scroll().flex_row().w_fill().scrollbar(Scrollbar::Auto),
+                                &mut |ui| {
+                                    show_bitmap(ui, bmp, natural, code);
+                                },
+                            );
+                        } else {
+                            group(ui.row().w_fill().justify_center().py(8), &mut |ui| {
+                                show_bitmap(ui, bmp, natural.min(fitted), code);
+                            });
+                        }
+                        return;
+                    }
+                    let highlighted = self.highlight_chunk(language, code, *content_hash);
                     group(
                         ui.scroll().flex_row().w_fill().scrollbar(Scrollbar::Hover),
                         &mut |ui| {
@@ -780,10 +1166,11 @@ impl PreviewState {
             } => {
                 let table_size = (base_size * 0.94).max(10.0).round();
                 let table_lh = (table_size * 1.42).round();
-                let col_widths: Vec<f32> = col_weights
-                    .iter()
-                    .map(|&cells| (cells as f32 * table_size * 0.62 + 24.0).clamp(76.0, 320.0))
-                    .collect();
+                let col_widths = table_widths(
+                    col_weights,
+                    table_size,
+                    ui.available_width().min(self.content_width),
+                );
                 let total_w: f32 = col_widths.iter().sum();
                 let r = theme.radius_sm;
                 group(
@@ -798,7 +1185,7 @@ impl PreviewState {
                         };
                         group(frame, &mut |ui| {
                             if *has_header && !headers.is_empty() {
-                                render_table_row(
+                                self.render_table_row(
                                     ui,
                                     headers,
                                     alignments,
@@ -809,6 +1196,7 @@ impl PreviewState {
                                     table_size,
                                     table_lh,
                                     theme,
+                                    base_dir,
                                     events,
                                 );
                             }
@@ -822,7 +1210,7 @@ impl PreviewState {
                                 } else {
                                     theme.background
                                 };
-                                render_table_row(
+                                self.render_table_row(
                                     ui,
                                     row,
                                     alignments,
@@ -833,6 +1221,7 @@ impl PreviewState {
                                     table_size,
                                     table_lh,
                                     theme,
+                                    base_dir,
                                     events,
                                 );
                             }
@@ -851,29 +1240,32 @@ impl PreviewState {
                 title,
                 link,
                 width_hint,
+                height_hint,
             } => {
-                self.render_image_block(
-                    ui,
-                    doc,
-                    src,
-                    alt,
-                    title,
-                    *link,
-                    *width_hint,
-                    base_size,
-                    theme,
-                    base_dir,
-                    events,
-                );
+                let mut render = |ui: &mut Ui<'_>| {
+                    self.render_image_block(
+                        ui,
+                        doc,
+                        src,
+                        alt,
+                        title,
+                        *link,
+                        *width_hint,
+                        *height_hint,
+                        base_size,
+                        theme,
+                        base_dir,
+                        events,
+                    )
+                };
+                if block.centered {
+                    group(ui.row().w_fill().justify_center(), &mut render);
+                } else {
+                    render(ui);
+                }
             }
-            BlockKind::FootnoteHeader(label) => {
-                group(ui.row().w_fill().pt(6).gap(6).items_center(), &mut |ui| {
-                    ui.text(format_args!("[^{label}]"))
-                        .text_sm()
-                        .font_semibold()
-                        .text_color(theme.accent);
-                    empty_box(ui.column().w_fill().h(1).bg(theme.border));
-                });
+            BlockKind::FootnoteDivider => {
+                empty_box(ui.column().w_fill().h(3).my(12).bg(theme.border_strong));
             }
         }
     }
@@ -888,155 +1280,317 @@ impl PreviewState {
         title: &str,
         link: Option<u32>,
         width_hint: Option<u32>,
+        height_hint: Option<u32>,
         base_size: f32,
         theme: &Theme,
         base_dir: Option<&Path>,
         events: &mut PreviewEvents,
     ) {
-        let local_png = resolve_local_png(src, base_dir);
-        let bitmap = if let Some(path) = &local_png {
-            match self.images.iter().find(|(p, _)| p == path).map(|(_, e)| e) {
-                Some(ImageEntry::Ready(bmp)) => Some(bmp.clone()),
-                Some(ImageEntry::Loading | ImageEntry::Failed) => None,
-                None => {
-                    if self.images.len() >= MAX_IMAGE_CACHE_ENTRIES {
-                        self.images.remove(0);
-                    }
-                    self.images.push((path.clone(), ImageEntry::Loading));
-                    events.load_images.push(path.clone());
-                    None
-                }
+        let bitmap = image_source(src, base_dir).and_then(|source| self.bitmap(source, events));
+        let target = link
+            .and_then(|idx| doc.links.get(idx as usize))
+            .map_or(src, String::as_str);
+        let label = [alt, title, src]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or_default();
+        let response = if let Some((bmp, natural)) = bitmap {
+            let (w, h) = image_size(
+                natural,
+                1.0,
+                width_hint,
+                height_hint,
+                ui.available_width().min(self.content_width),
+            );
+            let image = ui.image(&bmp).size(w, h).alt(label);
+            if title.is_empty() {
+                image.response()
+            } else {
+                image.tooltip(title).response()
             }
         } else {
-            None
-        };
-
-        let click_target = link
-            .and_then(|idx| doc.links.get(idx as usize).cloned())
-            .or_else(|| (!src.is_empty()).then(|| src.to_owned()));
-
-        if let Some(bmp) = bitmap {
-            let (raw_w, raw_h) = bmp.size();
-            if raw_w > 0 && raw_h > 0 {
-                let max_w = (ui.window_size().0 * 0.45).clamp(220.0, 760.0);
-                let natural_w = width_hint.map_or(raw_w as f32, |w| w as f32);
-                let mut w = natural_w.min(max_w);
-                let mut h = w * (raw_h as f32 / raw_w as f32);
-                const MAX_H: f32 = 480.0;
-                if h > MAX_H {
-                    h = MAX_H;
-                    w = h * (raw_w as f32 / raw_h as f32);
-                }
-                let caption = if !alt.is_empty() { alt } else { title };
-                let resp = group_resp(ui.column().gap(4), &mut |ui| {
-                    let mut img = ui.image(&bmp).size(w.round(), h.round());
-                    if !caption.is_empty() {
-                        img = img.alt(caption);
-                    }
-                    img.response();
-                    if !caption.is_empty() {
-                        ui.text(caption).text_sm().muted();
-                    }
-                });
-                if click_target.is_some() && resp.hovered() {
-                    ui.set_cursor(CursorIcon::Pointer);
-                }
-                if resp.clicked()
-                    && let Some(target) = click_target
-                {
-                    events.action = Some(PreviewAction::OpenLink(target));
-                }
-                return;
-            }
-        }
-
-        // Clean fallback card for remote URLs, non-PNG formats, or images currently loading.
-        let display_label = if !alt.is_empty() {
-            alt
-        } else if !title.is_empty() {
-            title
-        } else {
-            src
-        };
-        let card = group_resp(
-            ui.row()
-                .px(12)
-                .py(8)
-                .gap(8)
-                .items_center()
-                .bg_muted()
-                .border(1, theme.border)
-                .rounded_sm(),
-            &mut |ui| {
+            // A single compact line also keeps lists of missing local files readable.
+            group_resp(ui.row().items_center().gap(6), &mut |ui| {
                 ui.icon(IconName::FileImage)
-                    .size(base_size + 2.0)
+                    .size(base_size)
                     .text_color(theme.muted_foreground);
-                group(ui.column().gap(2), &mut |ui| {
-                    ui.text(display_label).text_sm().font_medium();
-                    if display_label != src && !src.is_empty() {
-                        ui.text(src).text_sm().muted().truncate();
-                    }
-                });
-            },
-        );
-        if click_target.is_some() && card.hovered() {
-            ui.set_cursor(CursorIcon::Pointer);
+                ui.text(label).text_sm().muted().truncate().tooltip(src);
+            })
+        };
+        if !target.is_empty() {
+            if response.hovered() {
+                ui.set_cursor(CursorIcon::Pointer);
+            }
+            if response.clicked() {
+                events.action = Some(PreviewAction::OpenLink(target.to_owned()));
+            }
         }
-        if card.clicked()
-            && let Some(target) = click_target
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rich_runs(
+        &mut self,
+        ui: &mut Ui<'_>,
+        runs: &[InlineRun],
+        links: &[String],
+        bold: bool,
+        size: f32,
+        lh: f32,
+        color: Color,
+        align: Align,
+        base_dir: Option<&Path>,
+        events: &mut PreviewEvents,
+    ) -> Option<String> {
+        let has_note = runs.iter().any(|r| r.footnote_ref);
+        if !has_note && runs.iter().all(|run| run.object.is_none()) {
+            return text_runs(ui, runs, links, bold, size, lh, color, align, true);
+        }
+        // A hard break starts a fresh inline layout. Otherwise the punctuation
+        // after one raised link can pull the entire next sentence into its cell.
+        if has_note
+            && runs
+                .iter()
+                .any(|r| r.text.contains('\n') && r.object.is_none())
         {
-            events.action = Some(PreviewAction::OpenLink(target));
+            let mut clicked = None;
+            let mut line = Vec::new();
+            for run in runs {
+                if run.object.is_some() || !run.text.contains('\n') {
+                    line.push(run.clone());
+                    continue;
+                }
+                for (i, part) in run.text.split('\n').enumerate() {
+                    if i > 0 {
+                        clicked = self
+                            .rich_runs(
+                                ui, &line, links, bold, size, lh, color, align, base_dir, events,
+                            )
+                            .or(clicked);
+                        line.clear();
+                    }
+                    if !part.is_empty() {
+                        line.push(InlineRun {
+                            text: part.to_owned(),
+                            ..run.clone()
+                        });
+                    }
+                }
+            }
+            return self
+                .rich_runs(
+                    ui, &line, links, bold, size, lh, color, align, base_dir, events,
+                )
+                .or(clicked);
         }
+        let dark = ui.theme().is_dark();
+        let available = ui.available_width().min(self.content_width).max(1.0);
+        let mut clicked = None;
+        let is_display =
+            |run: &InlineRun| matches!(run.object, Some(InlineObject::Math { display: true }));
+        // CPUI rich text is text-only. Keep adjacent text runs together and wrap them
+        // alongside inline objects, with display equations on rows of their own.
+        let mut remaining = runs;
+        while !remaining.is_empty() {
+            let display = is_display(&remaining[0]);
+            let count = if display {
+                1
+            } else {
+                remaining
+                    .iter()
+                    .position(is_display)
+                    .unwrap_or(remaining.len())
+            };
+            let (line, rest) = remaining.split_at(count);
+            remaining = rest;
+            let row = ui.row().w_fill().flex_wrap().items_center();
+            let row = match align {
+                _ if display => row.justify_center().py(4),
+                Align::Center => row.justify_center(),
+                Align::End => row.justify_end(),
+                _ => row,
+            };
+            group(row, &mut |ui| {
+                let mut start = 0;
+                for (index, run) in line.iter().enumerate() {
+                    if run.footnote_ref
+                        && let Some(dest) = run.link.and_then(|i| links.get(i as usize))
+                    {
+                        if start < index {
+                            clicked = text_runs(
+                                ui,
+                                &line[start..index],
+                                links,
+                                bold,
+                                size,
+                                lh,
+                                color,
+                                align,
+                                false,
+                            )
+                            .or(clicked.take());
+                        }
+                        let small = (size * 0.68).round().max(8.0);
+                        let ink = Color::hex(if dark { 0x84baff } else { 0x1457ad });
+                        group(
+                            ui.column().h(lh).pt((lh - size).max(0.0) * 0.25),
+                            &mut |ui| {
+                                if let Some(key) = ui
+                                    .rich_text(|t| {
+                                        t.link(&run.text, dest.as_str()).text_color(ink);
+                                    })
+                                    .text_size(small)
+                                    .line_height(small + 1.0)
+                                    .clicked_key()
+                                {
+                                    clicked = Some(key.to_owned());
+                                }
+                            },
+                        );
+                        start = index + 1;
+                        continue;
+                    }
+                    let Some(object) = &run.object else { continue };
+                    let (source, factor, width_hint, height_hint) = match object {
+                        InlineObject::Math { display } => {
+                            let Some(source) = math_source(&run.text, *display, dark) else {
+                                continue;
+                            };
+                            let em = size * if *display { 1.12 } else { 1.0 };
+                            (source, em / MATH_EM, None, None)
+                        }
+                        InlineObject::Image {
+                            src,
+                            width_hint,
+                            height_hint,
+                        } => {
+                            let Some(source) = image_source(src, base_dir) else {
+                                continue;
+                            };
+                            (source, 1.0, *width_hint, *height_hint)
+                        }
+                    };
+                    let Some((bmp, natural)) = self.bitmap(source, events) else {
+                        continue;
+                    };
+                    if start < index
+                        && let Some(link) = text_runs(
+                            ui,
+                            &line[start..index],
+                            links,
+                            bold,
+                            size,
+                            lh,
+                            color,
+                            align,
+                            false,
+                        )
+                    {
+                        clicked = Some(link);
+                    }
+                    let (width, height) =
+                        image_size(natural, factor, width_hint, height_hint, available);
+                    let resp = ui.image(&bmp).size(width, height).alt(&run.text).response();
+                    if let Some(link) = run.link.and_then(|i| links.get(i as usize)) {
+                        if resp.hovered() {
+                            ui.set_cursor(CursorIcon::Pointer);
+                        }
+                        if resp.clicked() {
+                            clicked = Some(link.clone());
+                        }
+                    }
+                    start = index + 1;
+                }
+                if start < line.len()
+                    && let Some(link) = text_runs(
+                        ui,
+                        &line[start..],
+                        links,
+                        bold,
+                        size,
+                        lh,
+                        color,
+                        align,
+                        start == 0,
+                    )
+                {
+                    clicked = Some(link);
+                }
+            });
+        }
+        clicked
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_table_row(
+        &mut self,
+        ui: &mut Ui<'_>,
+        cells: &[Vec<InlineRun>],
+        alignments: &[ColumnAlign],
+        col_widths: &[f32],
+        links: &[String],
+        is_header: bool,
+        bg: Color,
+        size: f32,
+        lh: f32,
+        theme: &Theme,
+        base_dir: Option<&Path>,
+        events: &mut PreviewEvents,
+    ) {
+        group(ui.row().w_fill().bg(bg).items_stretch(), &mut |ui| {
+            for (col_idx, &width) in col_widths.iter().enumerate() {
+                let cell = cells.get(col_idx).map(Vec::as_slice).unwrap_or_default();
+                if col_idx > 0 {
+                    empty_box(ui.column().w(1).h_fill().bg(theme.border));
+                }
+                let align = match alignments.get(col_idx).copied().unwrap_or_default() {
+                    ColumnAlign::Center => Align::Center,
+                    ColumnAlign::Right => Align::End,
+                    ColumnAlign::None | ColumnAlign::Left => Align::Start,
+                };
+                group(
+                    ui.column().w(Sizing::Fixed(width)).px(10).py(6),
+                    &mut |ui| {
+                        if cell.is_empty() {
+                            return;
+                        }
+                        if let Some(url) = self.rich_runs(
+                            ui,
+                            cell,
+                            links,
+                            is_header,
+                            size,
+                            lh,
+                            theme.foreground,
+                            align,
+                            base_dir,
+                            events,
+                        ) {
+                            events.action = Some(PreviewAction::OpenLink(url));
+                        }
+                    },
+                );
+            }
+        });
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_table_row(
-    ui: &mut Ui<'_>,
-    cells: &[Vec<InlineRun>],
-    alignments: &[ColumnAlign],
-    col_widths: &[f32],
-    links: &[String],
-    is_header: bool,
-    bg: Color,
-    size: f32,
-    lh: f32,
-    theme: &Theme,
-    events: &mut PreviewEvents,
-) {
-    group(ui.row().w_fill().bg(bg).items_stretch(), &mut |ui| {
-        for (col_idx, cell) in cells.iter().enumerate() {
-            if col_idx > 0 {
-                empty_box(ui.column().w(1).h_fill().bg(theme.border));
-            }
-            let width = col_widths.get(col_idx).copied().unwrap_or(120.0);
-            let align = match alignments.get(col_idx).copied().unwrap_or_default() {
-                ColumnAlign::Center => Align::Center,
-                ColumnAlign::Right => Align::End,
-                ColumnAlign::None | ColumnAlign::Left => Align::Start,
-            };
-            group(
-                ui.column().w(Sizing::Fixed(width)).px(10).py(6),
-                &mut |ui| {
-                    if cell.is_empty() {
-                        return;
-                    }
-                    if let Some(url) = rich_runs(
-                        ui,
-                        cell,
-                        links,
-                        is_header,
-                        size,
-                        lh,
-                        theme.foreground,
-                        align,
-                    ) {
-                        events.action = Some(PreviewAction::OpenLink(url));
-                    }
-                },
-            );
+fn table_widths(weights: &[usize], size: f32, available: f32) -> Vec<f32> {
+    const MIN: f32 = 76.0;
+    let mut widths: Vec<_> = weights
+        .iter()
+        .map(|&cells| (cells as f32 * size * 0.62 + 24.0).clamp(MIN, 320.0))
+        .collect();
+    // Reserve borders and keep small columns legible. Very wide tables can still scroll.
+    let budget = available - widths.len() as f32 - 2.0;
+    let total = widths.iter().sum::<f32>();
+    let minimum = MIN * widths.len() as f32;
+    if minimum <= budget && budget < total {
+        let factor = (budget - minimum) / (total - minimum);
+        for width in &mut widths {
+            *width = (MIN + (*width - MIN) * factor).floor();
         }
-    });
+    }
+    widths
 }
 
 fn emit_runs<'d>(
@@ -1069,9 +1623,6 @@ fn emit_runs<'d>(
         }
         if run.style.strikethrough {
             tr = tr.line_through().muted();
-        }
-        if run.footnote_ref {
-            tr = tr.font_weight(FontWeight::SEMIBOLD);
         }
         let _ = tr;
     }
@@ -1125,14 +1676,7 @@ fn block_bottom_gap(current: &Block, next: Option<&Block>) -> f32 {
         (BlockKind::CodeBlock { is_last: false, .. }, _) => 0.0,
         (BlockKind::Table { is_last: false, .. }, _) => 0.0,
         (BlockKind::AlertHeader(_), _) => 0.0,
-        (_, _)
-            if current.quote_depth > 0
-                && next.is_some_and(|n| {
-                    n.quote_depth == current.quote_depth && n.alert == current.alert
-                }) =>
-        {
-            0.0
-        }
+        (_, _) if next.is_some_and(|n| n.quote_join != 0) => 0.0,
         (_, _) if current.list_depth > 0 && next.is_some_and(|n| n.list_depth > 0) => 4.0,
         (BlockKind::Heading { .. }, _) => 8.0,
         _ => 10.0,
@@ -1158,7 +1702,41 @@ fn alert_color(theme: &Theme, alert: AlertKind) -> Color {
     }
 }
 
-fn resolve_local_png(src: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
+fn image_size(
+    (w, h): (u32, u32),
+    factor: f32,
+    width: Option<u32>,
+    height: Option<u32>,
+    available: f32,
+) -> (f32, f32) {
+    let ratio = w as f32 / h as f32;
+    let (w, h) = match (width, height) {
+        (Some(w), Some(h)) => (w as f32, h as f32),
+        (Some(w), None) => (w as f32, w as f32 / ratio),
+        (None, Some(h)) => (h as f32 * ratio, h as f32),
+        (None, None) => (w as f32 * factor, h as f32 * factor),
+    };
+    let scale = (available.max(1.0) / w).min(720.0 / h).min(1.0);
+    ((w * scale).round().max(1.0), (h * scale).round().max(1.0))
+}
+
+fn math_source(text: &str, display: bool, dark: bool) -> Option<PreviewImage> {
+    let delim = if display { "$$" } else { "$" };
+    let tex = text.strip_prefix(delim)?.strip_suffix(delim)?.trim();
+    (tex.len() <= MAX_MATH_BYTES).then(|| PreviewImage::Math {
+        tex: tex.to_owned(),
+        display,
+        dark,
+    })
+}
+
+fn image_source(src: &str, base_dir: Option<&Path>) -> Option<PreviewImage> {
+    resolve_local_image(src, base_dir)
+        .map(PreviewImage::Local)
+        .or_else(|| PreviewImage::remote(src))
+}
+
+fn resolve_local_image(src: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
     let trimmed = src.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') || has_url_scheme(trimmed) {
         return None;
@@ -1166,8 +1744,11 @@ fn resolve_local_png(src: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
     let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
     let decoded = decode_percent(without_query);
     let path = Path::new(decoded.as_ref());
-    let ext = path.extension().and_then(|e| e.to_str())?;
-    if !ext.eq_ignore_ascii_case("png") {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())?
+        .to_ascii_lowercase();
+    if decoded.starts_with("//") || decoded.starts_with(r"\\") || !is_image_extension(&ext) {
         return None;
     }
     if path.is_absolute() {
@@ -1175,6 +1756,13 @@ fn resolve_local_png(src: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
     } else {
         Some(base_dir?.join(path))
     }
+}
+
+pub(super) fn is_image_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "png" | "apng" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg"
+    ) || (cfg!(windows) && matches!(ext, "avif" | "heif" | "heic" | "tif" | "tiff"))
 }
 
 pub(super) fn has_url_scheme(value: &str) -> bool {
@@ -1224,5 +1812,220 @@ fn hex_val(byte: u8) -> Option<u8> {
         b'a'..=b'f' => Some(byte - b'a' + 10),
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_widths_fit_normal_previews_but_keep_a_readable_minimum() {
+        let widths = table_widths(&[4, 42, 12], 13.0, 478.0);
+        assert!(widths.iter().sum::<f32>() + 5.0 <= 478.0);
+        assert!(widths[1] > widths[2] && widths[2] > widths[0]);
+        assert_eq!(table_widths(&[4, 4, 4], 13.0, 120.0), vec![76.0; 3]);
+    }
+
+    #[test]
+    fn widening_a_pane_keeps_the_current_image_until_an_upgrade_succeeds() {
+        let mut state = PreviewState {
+            pixel_width: 320,
+            ..PreviewState::default()
+        };
+        let source = PreviewImage::Local("test.jpg".into());
+        let mut events = PreviewEvents::default();
+        let fitted = |width: u32| RenderedImage::Fitted {
+            bitmap: Bitmap::from_rgba(width, 1, vec![255; width as usize * 4]).unwrap(),
+            natural: (1024, 4),
+            requested: width,
+        };
+        assert!(state.bitmap(source.clone(), &mut events).is_none());
+        state.apply_image(source.clone(), Some(fitted(320)));
+        state.pixel_width = 650;
+        let (bitmap, size) = state.bitmap(source.clone(), &mut events).unwrap();
+        assert_eq!(bitmap.size(), (320, 1));
+        assert_eq!(size, (1024, 4));
+        assert!(state.bitmap(source.clone(), &mut events).is_some());
+        assert_eq!(events.load_images.len(), 2);
+        state.apply_image(source.clone(), None);
+        assert!(state.bitmap(source.clone(), &mut events).is_some());
+        assert_eq!(events.load_images.len(), 2);
+        state.pixel_width = 900;
+        state.bitmap(source.clone(), &mut events);
+        state.apply_image(source.clone(), Some(fitted(900)));
+        assert_eq!(
+            state.bitmap(source, &mut events).unwrap().0.size(),
+            (900, 1)
+        );
+    }
+
+    #[test]
+    fn remote_images_start_automatically_and_do_not_block_local_work() {
+        let mut state = PreviewState::default();
+        let mut events = PreviewEvents::default();
+        let source = image_source("https://img.example.org/photo?q=1#fragment", None).unwrap();
+        assert_eq!(
+            source,
+            PreviewImage::Remote("https://img.example.org/photo?q=1".into())
+        );
+        assert!(state.bitmap(source.clone(), &mut events).is_none());
+        assert_eq!(events.load_images.len(), 1);
+        assert_eq!(events.load_images[0].0, source);
+        for n in 0..10 {
+            state.bitmap(
+                PreviewImage::Remote(format!("https://img.example.org/{n}")),
+                &mut events,
+            );
+        }
+        assert_eq!(events.load_images.len(), 6);
+        state.bitmap(PreviewImage::Local("image.png".into()), &mut events);
+        assert_eq!(events.load_images.len(), 7);
+        drop(state);
+        assert!(
+            events
+                .load_images
+                .iter()
+                .all(|(_, session)| session.upgrade().is_none())
+        );
+    }
+
+    #[test]
+    fn superseded_parse_cannot_replace_a_newer_document() {
+        let mut state = PreviewState {
+            pending_revision: Some(3),
+            ..PreviewState::default()
+        };
+        let parsed = Arc::new(markdown::parse("# Original"));
+        assert!(!state.apply_parsed(4, 3, 0, Arc::clone(&parsed)));
+        assert!(state.pending_revision.is_none());
+        assert!(!state.initialized);
+        state.pending_revision = Some(5);
+        assert!(!state.apply_parsed(5, 3, 0, parsed));
+        assert_eq!(state.pending_revision, Some(5));
+        assert!(state.apply_parsed(5, 5, 0, Arc::new(markdown::parse("# Current"))));
+        assert_eq!(state.revision, 5);
+    }
+
+    #[test]
+    fn lookahead_keeps_working_after_a_full_cache() {
+        let mut state = PreviewState {
+            doc: Arc::new(markdown::parse("![next](https://img.example.org/next)")),
+            ..PreviewState::default()
+        };
+        for n in 0..MAX_IMAGE_CACHE_ENTRIES {
+            state.images.push((
+                PreviewImage::Local(format!("{n}.jpg").into()),
+                ImageEntry::Failed,
+            ));
+        }
+        state.cold_images = 1;
+        let mut events = PreviewEvents::default();
+        state.preload_assets(None, false, &mut events);
+        assert_eq!(events.load_images.len(), 1);
+        assert_eq!(state.images.len(), MAX_IMAGE_CACHE_ENTRIES);
+        assert_eq!(state.images[0].0, PreviewImage::Local("1.jpg".into()));
+        assert_eq!(state.cold_images, 0);
+    }
+
+    #[test]
+    fn opening_only_starts_images_near_the_requested_page() {
+        let source = format!(
+            "![first](first.jpg)\n\n{}![later](https://img.example.org/later.jpg)\n",
+            "text\n\n".repeat(20)
+        );
+        let mut state = PreviewState {
+            doc: Arc::new(markdown::parse(&source)),
+            ..PreviewState::default()
+        };
+        let mut events = PreviewEvents::default();
+        let base = Some(Path::new("docs"));
+        state.preload_first_screen(base, false, &mut events);
+        assert_eq!(events.load_images.len(), 1);
+        assert!(matches!(events.load_images[0].0, PreviewImage::Local(_)));
+        state.preload_assets(base, false, &mut events);
+        assert_eq!(events.load_images.len(), 2);
+        assert!(matches!(events.load_images[1].0, PreviewImage::Remote(_)));
+    }
+
+    #[test]
+    fn lookahead_deduplicates_urls_bounds_work_and_cancels_on_close() {
+        let mut source = String::from("Math $x$\n\n![local](logo.png)\n\n");
+        source.push_str(&"text\n\n".repeat(60));
+        source.push_str("| picture |\n|---|\n| ![cell](https://cdn.example.org/0) |\n\n");
+        for n in 0..40 {
+            source.push_str(&format!("![sample](https://cdn.example.org/{n})\n\n"));
+        }
+        let mut state = PreviewState {
+            doc: Arc::new(markdown::parse(&source)),
+            ..PreviewState::default()
+        };
+        let mut events = PreviewEvents::default();
+        for _ in 0..3 {
+            state.preload_assets(Some(Path::new("docs")), false, &mut events);
+        }
+        assert_eq!(events.load_images.len(), 6);
+        for (n, (image, _)) in events.load_images.iter().take(4).enumerate() {
+            assert_eq!(
+                image,
+                &PreviewImage::Remote(format!("https://cdn.example.org/{n}"))
+            );
+        }
+        assert!(matches!(events.load_images[4].0, PreviewImage::Math { .. }));
+        assert!(matches!(events.load_images[5].0, PreviewImage::Local(_)));
+        state.apply_image(events.load_images[0].0.clone(), None);
+        state.preload_assets(Some(Path::new("docs")), false, &mut events);
+        assert_eq!(events.load_images.len(), 7);
+        assert_eq!(
+            events.load_images[6].0,
+            PreviewImage::Remote("https://cdn.example.org/4".into())
+        );
+        state.suspend();
+        assert!(
+            events
+                .load_images
+                .iter()
+                .all(|(_, token)| token.upgrade().is_none())
+        );
+        assert!(state.images.is_empty());
+    }
+
+    #[test]
+    fn images_fit_the_pane_and_respect_explicit_html_sizes() {
+        let sized = |w, h, pane| image_size((640, 360), 1.0, w, h, pane);
+        assert_eq!(sized(None, None, 800.0), (640.0, 360.0));
+        assert_eq!(sized(Some(480), Some(270), 320.0), (320.0, 180.0));
+        assert_eq!(sized(Some(480), Some(240), 320.0), (320.0, 160.0));
+        assert_eq!(sized(None, Some(90), 800.0), (160.0, 90.0));
+        assert_eq!(sized(Some(320), None, 800.0), (320.0, 180.0));
+    }
+
+    #[test]
+    fn image_cache_deduplicates_pending_work_and_remembers_failures() {
+        let mut state = PreviewState::default();
+        let mut events = PreviewEvents::default();
+        let image = PreviewImage::Math {
+            tex: "x".into(),
+            display: false,
+            dark: false,
+        };
+        assert!(state.bitmap(image.clone(), &mut events).is_none());
+        assert!(state.bitmap(image.clone(), &mut events).is_none());
+        state.apply_image(image.clone(), None);
+        assert!(state.bitmap(image, &mut events).is_none());
+        assert_eq!(events.load_images.len(), 1);
+        let base = Path::new("docs");
+        assert_eq!(
+            resolve_local_image("a%20b.JPG?v=2", Some(base)),
+            Some(base.join("a b.JPG"))
+        );
+        for url in [
+            "https://example.org/x.png",
+            "//example.org/x.jpg",
+            r"\\server\file.svg",
+            "bad.exe",
+        ] {
+            assert!(resolve_local_image(url, Some(base)).is_none());
+        }
     }
 }

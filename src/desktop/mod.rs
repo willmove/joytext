@@ -7,6 +7,7 @@ mod interface;
 mod line;
 mod preferences;
 mod preview;
+mod preview_image;
 mod recovery;
 mod settings;
 #[cfg(test)]
@@ -118,7 +119,10 @@ pub struct Editor {
     search_worker: Option<Worker>,
     directory_worker: Option<Worker>,
     preview_worker: Option<Worker>,
-    preview_width: f32,
+    image_worker: Option<Worker>,
+    network_worker: Option<Worker>,
+    preview_fraction: f32,
+    recent_preview: Option<(u64, Instant, Box<PreviewState>)>,
     directory: directory::DirectoryPanel,
     search_generation: Arc<AtomicU64>,
     searching: bool,
@@ -279,7 +283,10 @@ impl Editor {
             search_worker: None,
             directory_worker: None,
             preview_worker: None,
-            preview_width: 0.0,
+            image_worker: None,
+            network_worker: None,
+            preview_fraction: 0.5,
+            recent_preview: None,
             directory: directory::DirectoryPanel::default(),
             search_generation: Arc::default(),
             searching: false,
@@ -599,10 +606,23 @@ impl Editor {
         let slot = match &job {
             Job::Search(_) => &mut self.search_worker,
             Job::Directory(_) => &mut self.directory_worker,
-            Job::Preview(_) | Job::LoadImage { .. } => &mut self.preview_worker,
+            // A slow host must not delay edits, local assets or math rendering.
+            Job::LoadImage {
+                source: preview_image::PreviewImage::Remote(_),
+                ..
+            } => &mut self.network_worker,
+            Job::LoadImage { .. } => &mut self.image_worker,
+            Job::Preview(_) => &mut self.preview_worker,
             _ => &mut self.worker,
         };
-        let worker = slot.get_or_insert_with(|| Worker::start(ui.waker()));
+        let worker = slot.get_or_insert_with(|| match &job {
+            Job::LoadImage {
+                source: preview_image::PreviewImage::Remote(_),
+                ..
+            } => Worker::pool(ui.waker(), 4),
+            Job::LoadImage { .. } => Worker::pool(ui.waker(), 2),
+            _ => Worker::start(ui.waker()),
+        });
         if !worker.submit(job) {
             self.notice = self.locale.text(M::BackgroundInterrupted).into();
             *slot = None;
@@ -915,17 +935,24 @@ impl Editor {
                 serial,
                 document,
             } => {
-                if let Some(i) = self.by_id(id)
-                    && let Some(preview) = self.tabs[i].preview.as_deref_mut()
-                {
-                    preview.apply_parsed(revision, serial, document);
+                if let Some(i) = self.by_id(id) {
+                    let tab = &mut self.tabs[i];
+                    if let Some(preview) = tab.preview.as_deref_mut() {
+                        preview.apply_parsed(tab.doc.revision(), revision, serial, document);
+                    }
                 }
             }
-            Completion::ImageLoaded { id, path, bitmap } => {
-                if let Some(i) = self.by_id(id)
+            Completion::ImageLoaded {
+                id,
+                source,
+                bitmap,
+                session,
+            } => {
+                if session.strong_count() > 0
+                    && let Some(i) = self.by_id(id)
                     && let Some(preview) = self.tabs[i].preview.as_deref_mut()
                 {
-                    preview.apply_image(path, bitmap);
+                    preview.apply_image(source, bitmap);
                 }
             }
         }
@@ -939,6 +966,13 @@ impl Editor {
         let Some(i) = self.by_id(id) else { return };
         let active = self.tabs[self.active].id;
         let tab = self.tabs.remove(i);
+        if self
+            .recent_preview
+            .as_ref()
+            .is_some_and(|(cached, ..)| *cached == id)
+        {
+            self.recent_preview = None;
+        }
         if let Some(recovery) = &mut self.recovery
             && let Some((path, _)) = tab.recovery
         {
@@ -1167,6 +1201,17 @@ impl Editor {
             }
         }
     }
+    fn expire_preview(&mut self, ui: &mut Ui<'_>) {
+        if let Some((id, at, preview)) = &self.recent_preview {
+            let ttl = Duration::from_secs(120).saturating_sub(at.elapsed());
+            let tab = &self.tabs[self.active];
+            if ttl.is_zero() || (*id == tab.id && tab.doc.revision() != preview.revision) {
+                self.recent_preview = None;
+            } else {
+                ui.request_repaint_after(ttl);
+            }
+        }
+    }
     fn set_preview_mode(&mut self, mode: PreviewMode) {
         let tab = &mut self.tabs[self.active];
         if tab.preview_mode == mode {
@@ -1175,12 +1220,20 @@ impl Editor {
         tab.preview_mode = mode;
         if mode == PreviewMode::Source {
             if let Some(mut preview) = tab.preview.take() {
-                preview.cancel();
+                preview.suspend();
+                // Keep at most one modest-sized document while viewing source.
+                self.recent_preview = (preview.initialized
+                    && preview.doc.source_bytes <= 256 * 1024)
+                    .then(|| (tab.id, Instant::now(), preview));
             }
             self.focus_editor = self.panel.is_none();
         } else {
-            tab.preview
-                .get_or_insert_with(|| Box::new(PreviewState::default()));
+            if tab.preview.is_none() {
+                let cached = self.recent_preview.take().filter(|(id, _, preview)| {
+                    *id == tab.id && preview.revision == tab.doc.revision()
+                });
+                tab.preview = Some(cached.map(|(_, _, p)| p).unwrap_or_default());
+            }
             if mode == PreviewMode::Split {
                 self.focus_editor = self.panel.is_none();
             }
@@ -1265,11 +1318,8 @@ impl Editor {
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| {
-                [
-                    "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "pdf",
-                ]
-                .iter()
-                .any(|&kind| ext.eq_ignore_ascii_case(kind))
+                ext.eq_ignore_ascii_case("pdf")
+                    || preview::is_image_extension(&ext.to_ascii_lowercase())
             });
         if external {
             if let Err(error) = open::that_detached(&path) {
@@ -1320,22 +1370,8 @@ impl Editor {
                 ui.open_dialog("help");
             }
             CheckUpdates => self.show_updates(ui),
-            MarkdownPreview => {
-                let next = if tab.preview_mode == PreviewMode::Split {
-                    PreviewMode::Source
-                } else {
-                    PreviewMode::Split
-                };
-                self.set_preview_mode(next);
-            }
-            MarkdownPreviewOnly => {
-                let next = if tab.preview_mode == PreviewMode::Full {
-                    PreviewMode::Source
-                } else {
-                    PreviewMode::Full
-                };
-                self.set_preview_mode(next);
-            }
+            MarkdownPreview => self.toggle_preview(ui, PreviewMode::Split),
+            MarkdownPreviewOnly => self.toggle_preview(ui, PreviewMode::Full),
             CaretAbove | CaretBelow => {
                 if full_preview {
                     return;

@@ -14,6 +14,66 @@ use joytext::{
 use std::sync::LazyLock;
 
 impl Editor {
+    fn preview_width(&self, window_width: f32, mode: PreviewMode) -> f32 {
+        if mode == PreviewMode::Full {
+            return window_width;
+        }
+        let span = (window_width - 5.0).max(1.0);
+        (span * self.preview_fraction)
+            .round()
+            .clamp(180.0, (span - 180.0).max(180.0))
+    }
+
+    pub(super) fn toggle_preview(&mut self, ui: &mut Ui<'_>, mode: PreviewMode) {
+        let previous = self.tabs[self.active].preview_mode;
+        self.set_preview_mode(if previous == mode {
+            PreviewMode::Source
+        } else {
+            mode
+        });
+        if previous != PreviewMode::Source {
+            return;
+        }
+        let pane_width = self.preview_width(ui.window_size().0, mode);
+        let tab = &mut self.tabs[self.active];
+        let id = tab.id;
+        let line = if self.prefs.preview_sync_scroll {
+            tab.view.top_line()
+        } else {
+            0
+        };
+        let base = tab.file.as_ref().and_then(|(path, _)| path.parent());
+        let Some(preview) = tab.preview.as_mut() else {
+            return;
+        };
+        let job = preview.sync_document(ui, id, &tab.doc);
+        let mut events = preview.prime_images(ui, mode, pane_width, base, line);
+        self.submit_preview(ui, id, job, &mut events);
+    }
+
+    fn submit_preview(
+        &mut self,
+        ui: &Ui<'_>,
+        active_tab_id: u64,
+        pending_preview_job: Option<Job>,
+        preview_events: &mut PreviewEvents,
+    ) {
+        if let Some(job) = pending_preview_job {
+            self.submit(ui, job);
+        }
+        for (source, session) in preview_events.load_images.drain(..) {
+            self.submit(
+                ui,
+                Job::LoadImage {
+                    session,
+                    id: active_tab_id,
+                    source,
+                    width: preview_events.image_width,
+                },
+            );
+        }
+    }
+
     fn menus(&mut self, ui: &mut Ui<'_>) {
         let locale = self.locale;
         let t = |key| locale.text(key);
@@ -580,12 +640,15 @@ fn syntax_name(language: &syntax::Language, locale: InterfaceLanguage) -> &'stat
 impl App for Editor {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.updater.poll(ui);
+        self.expire_preview(ui);
         let completed: Vec<_> = self
             .worker
             .iter()
             .chain(&self.search_worker)
             .chain(&self.directory_worker)
             .chain(&self.preview_worker)
+            .chain(&self.image_worker)
+            .chain(&self.network_worker)
             .flat_map(|w| w.results.try_iter())
             .collect();
         for result in completed {
@@ -634,20 +697,21 @@ impl App for Editor {
                     });
                 }
                 PreviewMode::Split => {
-                    if self.preview_width <= 0.0 {
-                        self.preview_width = (ui.window_size().0 * 0.5).clamp(220.0, 640.0);
-                    }
+                    // CPUI stores the second pane in logical pixels. Persist only
+                    // the user's fraction, excluding its five-pixel divider.
+                    let span = (ui.window_size().0 - 5.0).max(1.0);
+                    let wanted = self.preview_width(ui.window_size().0, PreviewMode::Split);
+                    let mut preview_width = wanted;
                     let tab = &mut self.tabs[self.active];
                     let language = tab.language();
                     let prefs = &self.prefs;
                     let custom_font = self.loaded_custom_font.as_deref();
-                    let preview_width = &mut self.preview_width;
                     let prev_rev = tab.doc.revision();
                     let base_dir = tab
                         .file
                         .as_ref()
                         .and_then(|(path, _)| path.parent().map(std::path::Path::to_path_buf));
-                    ui.resizable(preview_width)
+                    ui.resizable(&mut preview_width)
                         .size_second()
                         .min(180)
                         .min_rest(180)
@@ -680,6 +744,7 @@ impl App for Editor {
                                 preview.show(
                                     ui,
                                     PreviewMode::Split,
+                                    wanted,
                                     prefs,
                                     locale,
                                     base_dir.as_deref(),
@@ -688,6 +753,9 @@ impl App for Editor {
                                 )
                             });
                         });
+                    if preview_width != wanted {
+                        self.preview_fraction = (preview_width / span).clamp(0.0, 1.0);
+                    }
                 }
                 PreviewMode::Full => {
                     let tab = &mut self.tabs[self.active];
@@ -701,10 +769,12 @@ impl App for Editor {
                         .preview
                         .get_or_insert_with(|| Box::new(PreviewState::default()));
                     pending_preview_job = preview.sync_document(ui, tab.id, &tab.doc);
+                    let pane_width = ui.window_size().0;
                     preview_events = ui.key(("preview", tab.id), |ui| {
                         preview.show(
                             ui,
                             PreviewMode::Full,
+                            pane_width,
                             prefs,
                             locale,
                             base_dir.as_deref(),
@@ -715,18 +785,7 @@ impl App for Editor {
                 }
             }
 
-            if let Some(job) = pending_preview_job {
-                self.submit(ui, job);
-            }
-            for path in preview_events.load_images {
-                self.submit(
-                    ui,
-                    Job::LoadImage {
-                        id: active_tab_id,
-                        path,
-                    },
-                );
-            }
+            self.submit_preview(ui, active_tab_id, pending_preview_job, &mut preview_events);
             if let Some(line) = preview_events.scroll_editor_to {
                 let tab = &mut self.tabs[self.active];
                 let total = tab.doc.text().len_lines();

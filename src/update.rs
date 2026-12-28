@@ -7,7 +7,6 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
 };
 use tempfile::{NamedTempFile, TempDir};
 
@@ -97,24 +96,7 @@ fn download(release: &Update) -> Result<NamedTempFile> {
 }
 
 fn agent(seconds: u64) -> ureq::Agent {
-    // Match the existing Rust/MSVC build requirements without adding CMake.
-    #[allow(
-        deprecated,
-        reason = "ring is the non-CMake rustls provider used by JoyText"
-    )]
-    let provider = rustls::crypto::ring::default_provider();
-    let tls = ureq::tls::TlsConfig::builder()
-        .unversioned_rustls_crypto_provider(std::sync::Arc::new(provider))
-        .build();
-    ureq::Agent::config_builder()
-        .https_only(true)
-        .user_agent(concat!("JoyText/", env!("CARGO_PKG_VERSION")))
-        .max_redirects(5)
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_global(Some(Duration::from_secs(seconds)))
-        .tls_config(tls)
-        .build()
-        .into()
+    crate::http::config(10, seconds, 5).into()
 }
 
 #[derive(Deserialize)]
