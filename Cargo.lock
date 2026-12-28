@@ -1570,7 +1570,7 @@ dependencies = [
 
 [[package]]
 name = "joytext"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "cpui",
