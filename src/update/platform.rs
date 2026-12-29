@@ -130,7 +130,7 @@ impl Package {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn extract_file(reader: impl Read, payload: PathBuf) -> Result<PathBuf> {
+fn extract_file(reader: impl io::Read, payload: PathBuf) -> Result<PathBuf> {
     let mut file = File::create_new(&payload)?;
     let size = io::copy(&mut reader.take(MAX_DOWNLOAD + 1), &mut file)?;
     if !(1..=MAX_DOWNLOAD).contains(&size) {

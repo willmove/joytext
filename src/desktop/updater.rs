@@ -16,6 +16,7 @@ enum State {
     Installing,
     #[cfg(target_os = "linux")]
     Installed(semver::Version),
+    TimedOut(Option<Update>),
     Failed(String),
 }
 
@@ -64,6 +65,7 @@ impl Updater {
             self.start(ui, State::Checking, move || match installation.check() {
                 Ok(Some(update)) => State::Available(update),
                 Ok(None) => State::Current,
+                Err(error) if update::timed_out(&*error) => State::TimedOut(None),
                 Err(error) => State::Failed(error.to_string()),
             });
         }
@@ -137,7 +139,11 @@ enum Choice {
 
 impl Editor {
     pub(super) fn show_updates(&mut self, ui: &mut Ui<'_>) {
-        if matches!(self.updater.state, State::Idle | State::Current) {
+        // A failed background check may be hours old when the menu is opened.
+        if matches!(
+            self.updater.state,
+            State::Idle | State::Current | State::TimedOut(None) | State::Failed(_)
+        ) {
             self.updater.check(ui);
         }
         ui.open_dialog("updates");
@@ -196,6 +202,15 @@ impl Editor {
                             .w_fill();
                         Some((M::RestartNow, Choice::Restart(Target::Restart)))
                     }
+                    State::TimedOut(update) => {
+                        let (message, retry) = if update.is_some() {
+                            (M::DownloadTimeout, Choice::Download)
+                        } else {
+                            (M::CheckTimeout, Choice::Retry)
+                        };
+                        ui.text(t(message)).w_fill();
+                        Some((M::UpdateRetry, retry))
+                    }
                     State::Failed(error) => {
                         ui.text(t(M::UpdateFailed)).w_fill();
                         ui.text(error).w_fill().muted().text_sm();
@@ -206,7 +221,7 @@ impl Editor {
                     if ui.button(t(M::Close)).clicked() {
                         return Some(Choice::Close);
                     }
-                    if matches!(self.updater.state, State::Failed(_))
+                    if matches!(self.updater.state, State::Failed(_) | State::TimedOut(_))
                         && ui.button(t(M::UpdateReleases)).clicked()
                     {
                         return Some(Choice::Releases);
@@ -220,13 +235,17 @@ impl Editor {
         match choice {
             Some(Choice::Close) => ui.close_dialog("updates"),
             Some(Choice::Download) => {
-                if let State::Available(update) = &self.updater.state
+                if let State::Available(update) | State::TimedOut(Some(update)) =
+                    &self.updater.state
                     && let Some(installation) = self.updater.installation.clone()
                 {
                     let update = update.clone();
                     self.updater.start(ui, State::Downloading, move || {
                         match installation.prepare(&update) {
                             Ok(prepared) => State::Prepared(prepared),
+                            Err(error) if update::timed_out(&*error) => {
+                                State::TimedOut(Some(update))
+                            }
                             Err(error) => State::Failed(error.to_string()),
                         }
                     });

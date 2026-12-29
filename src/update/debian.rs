@@ -1,4 +1,5 @@
 use super::*;
+use tempfile::NamedTempFile;
 
 pub(crate) const BINARY: &str = "/usr/bin/joytext";
 const HELPER: &str = "/usr/lib/joytext/install-update";

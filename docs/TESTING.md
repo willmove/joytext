@@ -25,6 +25,16 @@ Debian 12 容器还会用本次生成的 `.deb` 构造较高版本，验证更�
 
 glibc 包构建使用 `curl`、`file`、`jq`、`desktop-file-utils` 和 `dpkg-dev`。Wayland 检查使用 Weston。各架构的构建基线和测试依赖记录在 CI 工作流中。[CI 工作流](../.github/workflows/ci.yml)
 
+## 应用内更新
+
+默认测试使用模拟响应，覆盖下载中断、断点续传、服务器忽略续传请求、错误的下载范围、大小和 SHA-256 校验失败。以下可选测试会从 GitHub 获取最新正式版信息，下载并校验 macOS ARM64 和 Windows x64 压缩包。文件保存在临时目录，测试结束后删除，不安装或启动应用。
+
+```sh
+cargo test --locked --bin joytext update::tests::live_desktop_downloads -- --ignored --nocapture
+```
+
+验证系统代理时，在没有设置 `HTTPS_PROXY`、`ALL_PROXY`、`HTTP_PROXY` 及对应小写变量的进程中运行测试。检查 `NO_PROXY`、`no_proxy` 和系统代理例外列表是否包含 GitHub 或其下载域名。
+
 ## 风险用例
 
 | 对象 | 输入与动作 | 预期 |

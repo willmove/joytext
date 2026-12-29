@@ -17,13 +17,15 @@ JoyText 是使用 Rust 与 CPUI 构建的原生桌面文本编辑器。它使用
 | Linux（glibc） | `x86_64`、`aarch64`、`i686`、`armv7`、`powerpc64le`、`riscv64`、`s390x` | 下载 `.deb` 或解压 `.tar.gz` 后运行 `./joytext`。前三种架构也提供 AppImage。 |
 | Alpine Linux 3.23（musl） | `x86_64`、`aarch64` | 解压 `JoyText-linux-musl-<架构>.tar.gz`，在图形会话运行 `./joytext`。 |
 
-[下载最新正式版及 SHA-256 校验清单](https://github.com/willmove/joytext/releases/latest) · [v0.4.0 发布说明 / Release Notes](docs/releases/v0.4.0.md)
+[下载最新正式版及 SHA-256 校验清单](https://github.com/willmove/joytext/releases/latest) · [v0.4.1 发布说明 / Release Notes](docs/releases/v0.4.1.md)
 
 从 v0.3.2 起，macOS 正式版使用 Developer ID 签名并通过 Apple 公证。如果旧版被系统拦截，请下载最新正式版。`main` 分支的测试构建仍使用临时签名，从浏览器下载后可能被系统拦截。
 
 ## 应用内更新
 
 带更新功能的构建会在启动后后台检查 [GitHub 正式版](https://github.com/willmove/joytext/releases/latest)。也可以打开“帮助 → 检查更新”。发现新版后，在应用内下载并验证更新。便携版选择“安装并重启”，Debian 安装包按下方步骤授权。重启前可以保存、放弃修改或取消重启。重启后 JoyText 会重新打开原先打开的磁盘文件。
+
+遇到网络超时或连接中断时，JoyText 最多自动重试两次。下载中断后会尝试从断点继续，服务器不支持续传时会重新下载。更新器优先使用环境变量中的代理，也能读取 macOS 和 Windows 的手动系统代理设置。如果仍然超时，请检查网络和代理，或在更新对话框中打开下载页手动安装。
 
 | 发布包 | 应用内更新 |
 | --- | --- |

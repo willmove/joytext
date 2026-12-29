@@ -1,18 +1,19 @@
 use semver::Version;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::{
     env,
     fs::File,
-    io::{self, Read, Write},
+    io,
     path::{Path, PathBuf},
     process::Command,
 };
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::TempDir;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod debian;
+mod network;
 mod platform;
+mod proxy;
 
 pub(crate) const RELEASES: &str = "https://github.com/willmove/joytext/releases";
 const LATEST: &str = "https://api.github.com/repos/willmove/joytext/releases/latest";
@@ -21,6 +22,14 @@ const MAX_METADATA: u64 = 1024 * 1024;
 const STAGE_PREFIX: &str = ".joytext-update-";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+pub(crate) fn timed_out(error: &(dyn std::error::Error + 'static)) -> bool {
+    match error.downcast_ref::<ureq::Error>() {
+        Some(ureq::Error::Timeout(_) | ureq::Error::StatusCode(408 | 504)) => true,
+        Some(ureq::Error::Io(e)) => e.kind() == io::ErrorKind::TimedOut,
+        _ => false,
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct Installation {
@@ -37,35 +46,21 @@ impl Installation {
     }
 
     pub(crate) fn check(&self) -> Result<Option<Update>> {
-        let response = agent(20)
-            .get(LATEST)
-            .header("Accept", "application/vnd.github+json")
-            .call()?;
-        let mut json = Vec::new();
-        response
-            .into_body()
-            .into_reader()
-            .take(MAX_METADATA + 1)
-            .read_to_end(&mut json)?;
-        if json.len() as u64 > MAX_METADATA {
-            return Err("Release metadata exceeds the size limit".into());
-        }
         let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
-        let release: Release = serde_json::from_slice(&json)?;
-        release.update_for(&current, &self.kind.asset_name())
+        network::latest()?.update_for(&current, &self.kind.asset_name())
     }
 
     pub(crate) fn prepare(&self, release: &Update) -> Result<Downloaded> {
         #[cfg(target_os = "linux")]
         if matches!(self.kind, platform::Package::Debian) {
-            let package = debian::Package::prepare(download(release)?, release)?;
+            let package = debian::Package::prepare(network::download(release)?, release)?;
             return Ok(Downloaded::Debian(package));
         }
         let installed = fingerprint(&self.binary())?;
         let staging = tempfile::Builder::new()
             .prefix(STAGE_PREFIX)
             .tempdir_in(self.parent()?)?;
-        let download = download(release)?;
+        let download = network::download(release)?;
         let payload = self.kind.extract(download.path(), staging.path())?;
         Ok(Downloaded::Portable(Prepared {
             installation: self.clone(),
@@ -85,18 +80,6 @@ impl Installation {
     fn binary(&self) -> PathBuf {
         self.kind.binary(&self.path)
     }
-}
-
-fn download(release: &Update) -> Result<NamedTempFile> {
-    let mut file = NamedTempFile::new()?;
-    let response = agent(180).get(&release.url).call()?;
-    verified_copy(response.into_body().into_reader(), &mut file, release)?;
-    file.flush()?;
-    Ok(file)
-}
-
-fn agent(seconds: u64) -> ureq::Agent {
-    crate::http::config(10, seconds, 5).into()
 }
 
 #[derive(Deserialize)]
@@ -160,24 +143,6 @@ impl Release {
             sha256,
         }))
     }
-}
-
-fn verified_copy(reader: impl Read, mut output: impl Write, release: &Update) -> Result<()> {
-    let mut reader = reader.take(release.size + 1);
-    let mut sha256 = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = reader.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        sha256.update(&buffer[..read]);
-        output.write_all(&buffer[..read])?;
-    }
-    if reader.limit() != 1 || <[u8; 32]>::from(sha256.finalize()) != release.sha256 {
-        return Err("The update package failed its size or SHA-256 check".into());
-    }
-    Ok(())
 }
 
 pub(crate) enum Downloaded {

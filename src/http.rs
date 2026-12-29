@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 /// Shared HTTPS defaults. Keep separate connection pools and redirect policies
 /// for release downloads and untrusted Markdown content.
-pub(crate) fn config(connect: u64, total: u64, redirects: u32) -> ureq::config::Config {
+pub(crate) fn config(connect: Duration, total: Duration, redirects: u32) -> ureq::config::Config {
     // Match the existing Rust/MSVC build requirements without adding CMake.
     #[allow(
         deprecated,
@@ -16,8 +16,8 @@ pub(crate) fn config(connect: u64, total: u64, redirects: u32) -> ureq::config::
         .https_only(true)
         .user_agent(concat!("JoyText/", env!("CARGO_PKG_VERSION")))
         .max_redirects(redirects)
-        .timeout_connect(Some(Duration::from_secs(connect)))
-        .timeout_global(Some(Duration::from_secs(total)))
+        .timeout_connect(Some(connect))
+        .timeout_global(Some(total))
         .tls_config(tls)
         .build()
 }

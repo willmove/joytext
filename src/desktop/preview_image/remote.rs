@@ -1,7 +1,7 @@
 //! Fetch only explicit HTTPS image sources. Never forward document paths,
 //! user credentials or cookies. Redirects require a separate trust decision.
 use super::{MAX_FILE_BYTES, RenderedImage, cache, decode_at_width, read_bounded};
-use std::{net::IpAddr, sync::LazyLock};
+use std::{net::IpAddr, sync::LazyLock, time::Duration};
 use ureq::{
     Agent, Error,
     config::Config,
@@ -83,7 +83,7 @@ impl Resolver for ImageResolver {
 pub(super) fn load(src: &str, width: u32) -> Option<RenderedImage> {
     static CLIENT: LazyLock<Agent> = LazyLock::new(|| {
         Agent::with_parts(
-            crate::http::config(4, 10, 0),
+            crate::http::config(Duration::from_secs(4), Duration::from_secs(10), 0),
             DefaultConnector::default(),
             ImageResolver,
         )
